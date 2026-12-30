@@ -3,10 +3,69 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "trainer_step_internal.hpp"
+#ifndef GSPLAT_DELIVERY_MODE
+#include <fstream>
+#include <nlohmann/json.hpp>
+#endif
 
 namespace geosun::splat::training {
     using namespace trainer_detail;
     namespace {
+        // Resolves whether the dataset has an active camera-mounted light source (requiring
+        // CameraLightGrid + CameraVeilingGlare). Reads scene.dat photometric flags first; in
+        // non-delivery builds falls back to manifest.json for pre-upgrade bundles. Defaults to
+        // true when no metadata exists (raw COLMAP / synthetic tests).
+        [[nodiscard]] bool resolve_active_light_camera_mode(const std::filesystem::path& dataset_path) {
+            if (dataset_path.empty())
+                return true;
+            std::error_code ec;
+            const auto bundle_path = dataset_path / "scene.dat";
+            if (geosun::splat::core::native_fs::is_regular_file(bundle_path, ec)) {
+                if (const auto bundle = geosun::splat::io::read_scene_bundle_cached(bundle_path);
+                    bundle &&
+                    ((*bundle)->flags & geosun::splat::io::SceneBundle::kFlagHasPhotometricInfo) != 0u) {
+                    return ((*bundle)->flags & geosun::splat::io::SceneBundle::kFlagActiveLight) != 0u;
+                }
+            }
+#ifndef GSPLAT_DELIVERY_MODE
+            const auto manifest_path = dataset_path / "manifest.json";
+            ec.clear();
+            if (geosun::splat::core::native_fs::is_regular_file(manifest_path, ec)) {
+                std::ifstream file;
+                if (geosun::splat::core::open_file_for_read(manifest_path, file)) {
+                    const auto json = nlohmann::json::parse(file, nullptr, false);
+                    if (!json.is_discarded() && json.is_object()) {
+                        if (const auto req = json.find("request"); req != json.end() && req->is_object()) {
+                            if (const auto pn = req->find("photometric_normalization");
+                                pn != req->end() && pn->is_object()) {
+                                if (const auto al = pn->find("active_light_passthrough");
+                                    al != pn->end() && al->is_boolean()) {
+                                    return al->get<bool>();
+                                }
+                            }
+                        }
+                        if (const auto sm = json.find("static_masks"); sm != json.end() && sm->is_object()) {
+                            if (const auto pm = sm->find("photometric"); pm != sm->end() && pm->is_object()) {
+                                bool calibrated = false;
+                                if (const auto ex = pm->find("exposure"); ex != pm->end() && ex->is_object()) {
+                                    calibrated = ex->value("calibrated", false);
+                                }
+                                if (calibrated) {
+                                    if (const auto al = pm->find("active_light"); al != pm->end() && al->is_object()) {
+                                        if (const auto act = al->find("active"); act != al->end() && act->is_boolean()) {
+                                            return act->get<bool>();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+#endif
+            return true;
+        }
+
         PPISPRenderOverrides toRenderOverrides(const PPISPViewportOverrides& ov) {
             PPISPRenderOverrides r;
             r.exposure_offset = ov.exposure_offset;
@@ -76,8 +135,10 @@ namespace geosun::splat::training {
             if (!slots)
                 return std::unexpected(std::string(slots.error().user_message()));
             const int camera_slots = *slots;
+            active_light_camera_mode_ = resolve_active_light_camera_mode(params_.dataset.data_path);
+            const bool enable_camera_light = active_light_camera_mode_;
 
-            if (params_.optimization.use_exposure_correction && train_dataset_) {
+            if (params_.optimization.use_exposure_correction && train_dataset_ && enable_camera_light) {
                 std::vector<int> unique_cam_ids;
                 for (const auto& cam : train_dataset_->get_cameras()) {
                     if (cam) {
@@ -151,7 +212,7 @@ namespace geosun::splat::training {
             config.charbonnier_tv = true;
             config.linear_light = true;
             config.zero_dc_per_image = params_.optimization.ppisp_active();
-            config.zero_prior_weight = 0.012f;
+            config.zero_prior_weight = 0.015f;
             config.beta1 = 0.7;
             config.beta2 = 0.85;
             config.eps = 1e-6;
@@ -168,14 +229,16 @@ namespace geosun::splat::training {
                 config,
                 BilateralGridParameterization::ExposureChroma);
 
-            LOG_INFO("Bilateral grid initialized: {}x{}x{} for {} camera slots ({} train images, {}, lr={:.2e})",
+            LOG_INFO("Bilateral grid initialized: {}x{}x{} for {} camera slots ({} train images, {}, lr={:.2e}, zero_prior={:.3f}, camera_light={})",
                      params_.optimization.bilateral_grid_X,
                      params_.optimization.bilateral_grid_Y,
                      params_.optimization.bilateral_grid_W,
                      camera_slots,
                      train_dataset_size_,
                      config.per_image_adam ? "PerImageAdam" : "Adam",
-                     config.lr);
+                     config.lr,
+                     config.zero_prior_weight,
+                     enable_camera_light ? "on" : "off");
 
             return {};
         } catch (const std::exception& e) {
@@ -297,6 +360,7 @@ namespace geosun::splat::training {
         }
 
         try {
+            active_light_camera_mode_ = resolve_active_light_camera_mode(params_.dataset.data_path);
             PPISPConfig config;
             const int n_frames = std::max(1, static_cast<int>(train_dataset_->get_cameras().size()));
             const double v_est = std::max(
@@ -311,7 +375,9 @@ namespace geosun::splat::training {
             config.final_lr_factor = 0.05;
             config.exposure_mean = 0.0f;
             config.color_mean = 0.0f;
-            config.color_l2 = 0.0f;
+            config.exposure_prior_reg = active_light_camera_mode_ ? 0.0f : 0.006f;
+            config.color_l2 = 0.010f;
+            config.exposure_bleach_reg = 4.0f;
 
             ppisp_ = std::make_unique<PPISP>(get_total_iterations(), config);
             for (const auto& cam : train_dataset_->get_cameras()) {
@@ -321,11 +387,57 @@ namespace geosun::splat::training {
             }
             ppisp_->finalize();
 
-            LOG_INFO("PPISP initialized: {} cameras (physical), {} frames, {}, lr={:.2e}, warmup={}",
+            // Load scene.dat v3 per-frame residual_ev priors (when calibrated) so PPISP starts at
+            // exact step-0 exposure (s = 1.0, b = 0.0) in both Single and Partition Stage-1 and
+            // locks global intercept drift via prior-anchored zero-mean projection. Frames without
+            // a valid prior (NaN, legacy v2 scene.dat, or raw COLMAP) stay uninitialized for
+            // Visit-1 ratio-of-sums luminance cold-start.
+            std::unordered_map<std::string, float> residual_ev_by_name;
+            if (!params_.dataset.data_path.empty()) {
+                std::error_code ec;
+                const auto bundle_path = params_.dataset.data_path / "scene.dat";
+                if (geosun::splat::core::native_fs::is_regular_file(bundle_path, ec)) {
+                    if (const auto bundle = geosun::splat::io::read_scene_bundle_cached(bundle_path);
+                        bundle &&
+                        ((*bundle)->flags & geosun::splat::io::SceneBundle::kFlagHasPhotometricInfo) != 0u) {
+                        residual_ev_by_name.reserve((*bundle)->images.size());
+                        for (const auto& img : (*bundle)->images) {
+                            if (std::isfinite(img.residual_ev) && std::abs(img.residual_ev) <= 16.0f) {
+                                std::string norm_name = img.name;
+                                std::replace(norm_name.begin(), norm_name.end(), '\\', '/');
+                                residual_ev_by_name.emplace(std::move(norm_name), img.residual_ev);
+                            }
+                        }
+                    }
+                }
+            }
+            if (!residual_ev_by_name.empty()) {
+                std::unordered_map<int, float> uid_to_prior_ev;
+                uid_to_prior_ev.reserve(train_dataset_->get_cameras().size());
+                for (const auto& cam : train_dataset_->get_cameras()) {
+                    if (!cam)
+                        continue;
+                    std::string norm_name = cam->image_name();
+                    std::replace(norm_name.begin(), norm_name.end(), '\\', '/');
+                    if (const auto it = residual_ev_by_name.find(norm_name);
+                        it != residual_ev_by_name.end()) {
+                        uid_to_prior_ev.emplace(cam->uid(), it->second);
+                    }
+                }
+                if (!uid_to_prior_ev.empty()) {
+                    ppisp_->set_exposure_priors(uid_to_prior_ev);
+                }
+            }
+
+            LOG_INFO("PPISP initialized: {} cameras (physical), {} frames, {}, lr={:.2e}, warmup={}, exp_prior_reg={:.3f}, priors={}/{}, active_light={}",
                      ppisp_->num_cameras(), ppisp_->num_frames(),
                      config.direct_frame_lr ? "PerFrameAdam" : "Adam",
                      config.lr,
-                     config.warmup_steps);
+                     config.warmup_steps,
+                     config.exposure_prior_reg,
+                     ppisp_->valid_exposure_prior_count(),
+                     ppisp_->num_frames(),
+                     active_light_camera_mode_ ? "on" : "off");
 
             refresh_dc_max_rgb();
 

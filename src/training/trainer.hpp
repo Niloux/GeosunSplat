@@ -825,6 +825,8 @@ namespace geosun::splat::training {
         core::Tensor median_depth_grad_;
         core::Tensor free_space_limit_;
         core::Tensor free_space_weight_;
+        core::Tensor solid_surface_depth_;
+        core::Tensor solid_surface_weight_;
         core::Tensor bilateral_depth_guide_;
         core::Tensor bilateral_coarse_target_depth_;
         core::Tensor bilateral_depth_reduce_buf_;
@@ -1183,6 +1185,7 @@ namespace geosun::splat::training {
         bool camera_light_grid_frozen_ = false;
         bool camera_veiling_glare_frozen_ = false;
         bool global_depth_bounds_frozen_ = false;
+        bool active_light_camera_mode_ = true;
         std::unordered_map<int, int> bilateral_frame_slot_map_;
         int appearance_settlement_min_visits_ = 0;
         bool appearance_settlement_active_ = false;

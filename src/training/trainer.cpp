@@ -796,6 +796,8 @@ namespace geosun::splat::training {
         median_depth_grad_ = {};
         free_space_limit_ = {};
         free_space_weight_ = {};
+        solid_surface_depth_ = {};
+        solid_surface_weight_ = {};
         release_step_scratch();
         roi_weight_map_ = {};
         corner_wedge_weight_map_ = {};
@@ -2692,6 +2694,8 @@ namespace geosun::splat::training {
         median_depth_grad_ = {};
         free_space_limit_ = {};
         free_space_weight_ = {};
+        solid_surface_depth_ = {};
+        solid_surface_weight_ = {};
         densification_ssim_workspace_ = {};
         densification_error_map_ = {};
         gut_view_compensation_ = {};

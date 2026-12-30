@@ -337,7 +337,7 @@
 
         // Compile-time cold read-only per-pixel SMEM slot offsets (bank-conflict-free [slots][32]).
         constexpr int kOffExtra = 0;
-        constexpr int kCntExtra = (kHasRayDepth && kExtraDepth) ? 4 : 0; // fs_lim, fs_w, v_med, v_d_vo
+        constexpr int kCntExtra = (kHasRayDepth && kExtraDepth) ? 6 : 0; // fs_lim, fs_w, v_med, v_d_vo, ss_d, ss_w
         constexpr int kOffNorm8 = kOffExtra + kCntExtra;
         constexpr int kCntNorm8 = (CDIM == 8) ? 8 : 0; // vn0, vn1, vn2, vd2, np0, np1, np2, npw
         constexpr int kOffCv = kOffNorm8 + kCntNorm8;
@@ -484,6 +484,7 @@
         bool f_med = false;
         bool f_free = false;
         bool f_vdvo = false;
+        bool f_ss = false;
         bool f_cv = false;
         bool f_edge = false;
         bool f_vnorm = false;
@@ -526,6 +527,8 @@
                 float v_med = 0.f;
                 float fs_lim = 0.f;
                 float fs_w = 0.f;
+                float ss_d = 0.f;
+                float ss_w = 0.f;
                 float v_d_vo = 0.f;
                 if constexpr (kExtraDepth && kHasRayDepth) {
                     if (extra_depth.has_median()) {
@@ -540,6 +543,13 @@
                         if (fs_lim > 0.f) {
                             fs_w = __ldg(extra_depth.free_space_weight + pix);
                             has_gradient |= (fs_w > 0.f);
+                        }
+                    }
+                    if (extra_depth.has_solid_surface()) {
+                        ss_d = __ldg(extra_depth.solid_surface_depth + pix);
+                        if (ss_d > 0.f) {
+                            ss_w = __ldg(extra_depth.solid_surface_weight + pix);
+                            has_gradient |= (ss_w > 0.f);
                         }
                     }
                     if (extra_depth.has_value_only_depth()) {
@@ -651,10 +661,13 @@
                             s_ro[kOffExtra + 1][lane] = fs_w;
                             s_ro[kOffExtra + 2][lane] = v_med;
                             s_ro[kOffExtra + 3][lane] = v_d_vo;
+                            s_ro[kOffExtra + 4][lane] = ss_d;
+                            s_ro[kOffExtra + 5][lane] = ss_w;
                             med_id = med_id_l;
                             f_med = (med_id_l >= 0 && v_med != 0.f);
                             f_free = (fs_lim > 0.f && fs_w > 0.f);
                             f_vdvo = (v_d_vo != 0.f);
+                            f_ss = (ss_d > 0.f && ss_w > 0.f);
                         }
                     }
                 }
@@ -678,11 +691,13 @@
         constexpr uint32_t kFlagVNorm = 1u << 5;
         constexpr uint32_t kFlagVd2 = 1u << 6;
         constexpr uint32_t kFlagNormPrior = 1u << 7;
+        constexpr uint32_t kFlagSurfSolid = 1u << 8;
         uint32_t warp_flags = 0u;
         if constexpr (kHasRayDepth && kExtraDepth) {
             if (__any_sync(0xffffffffu, f_med)) warp_flags |= kFlagMed;
             if (__any_sync(0xffffffffu, f_free)) warp_flags |= kFlagFree;
             if (__any_sync(0xffffffffu, f_vdvo)) warp_flags |= kFlagVdVo;
+            if (__any_sync(0xffffffffu, f_ss)) warp_flags |= kFlagSurfSolid;
         }
         if constexpr (kUseCv) {
             if (__any_sync(0xffffffffu, f_cv)) warp_flags |= kFlagCv;
@@ -884,6 +899,17 @@
                             }
                         }
                         [[maybe_unused]] const bool in_free_space = (fs_eff > 0.f);
+                        if constexpr (kHasRayDepth && kExtraDepth) {
+                            if ((warp_flags & kFlagSurfSolid) && !in_free_space) {
+                                const float ss_d_cur = s_ro[kOffExtra + 4][lane];
+                                const float ss_w_cur = s_ro[kOffExtra + 5][lane];
+                                const float ss_pull =
+                                    solid_surface_opacity_pull(depth, ss_d_cur, ss_w_cur, g0_op.w);
+                                if (ss_pull > 0.f) {
+                                    v_opac_extra -= vis * ss_pull;
+                                }
+                            }
+                        }
 
                         [[maybe_unused]] float v_alpha_med = 0.f;
                         float color_dot = 0.f;

@@ -38,7 +38,10 @@ namespace geosun::splat::training::kernels {
                                    float* grad_vignetting_params, float* grad_color_params,
                                    float* grad_rgb_in, int height, int width, int num_cameras, int num_frames,
                                    int camera_idx, int frame_idx, cudaStream_t stream = nullptr,
-                                   bool clamp_without_crf = true, bool linear_light = false);
+                                   bool clamp_without_crf = true, bool linear_light = false,
+                                   float exposure_bleach_reg = 0.0f,
+                                   const float* fg_alpha_hw = nullptr,
+                                   int full_num_pixels = 0);
 
     // Fused dual backward pass (CHW layout): accumulates parameter gradients from grad_rgb_out,
     // writes main dL/drgb_in into grad_rgb_in, and transforms aux_grad_io in-place without
@@ -51,7 +54,10 @@ namespace geosun::splat::training::kernels {
                                         int height, int width, int num_cameras, int num_frames,
                                         int camera_idx, int frame_idx, cudaStream_t stream = nullptr,
                                         bool clamp_main = true, bool clamp_aux = false,
-                                        bool mask_aux_lt_one = false, bool linear_light = false);
+                                        bool mask_aux_lt_one = false, bool linear_light = false,
+                                        float exposure_bleach_reg = 0.0f,
+                                        const float* fg_alpha_hw = nullptr,
+                                        int full_num_pixels = 0);
 
     struct PPISPAdamGroup {
         float* params = nullptr;
@@ -72,18 +78,29 @@ namespace geosun::splat::training::kernels {
                                           float frame_bc1_rcp = -1.0f,
                                           float frame_bc2_sqrt_rcp = -1.0f);
 
-    // Per-frame ZCA color latent L2 regulariser.
+    // Per-frame ZCA color latent L2 and optional prior-centered Charbonnier residual anchor
+    // (applied only where exposure_prior_mask > 0.5).
     // Null grad or loss skips that output. Grad is accumulated (+=). Caller zeros *loss if writing it.
     // When active_frame_idx >= 0, gradients are written only for that frame index.
-    void launch_ppisp_frame_reg(const float* color_params, float* color_grad,
+    void launch_ppisp_frame_reg(const float* exposure_params, float* exposure_grad,
+                                const float* color_params, float* color_grad,
                                 float* loss, int num_frames,
                                 float color_l2_weight,
                                 cudaStream_t stream = nullptr,
-                                int active_frame_idx = -1);
+                                int active_frame_idx = -1,
+                                float exposure_prior_reg_weight = 0.0f,
+                                const float* exposure_prior = nullptr,
+                                const float* exposure_prior_mask = nullptr);
 
-    // Subtract per-vector mean of exposure [N] and colour [N, 8] in one launch.
+    // Subtract global exposure gauge drift and per-channel colour mean in one launch.
+    // When exposure_prior and exposure_prior_mask are non-null, exposure is projected via
+    // prior-anchored zero-mean: e_i -= mean_{mask[j] > 0.5}(e_j - prior_j), locking global
+    // intercept drift to 0 while allowing arbitrary inter-frame EV spans with zero resistance.
+    // Otherwise subtracts unconstrained mean(e_j) over all frames.
     void launch_ppisp_project_mean(float* exposure_params, float* color_params, int num_frames,
-                                   cudaStream_t stream = nullptr);
+                                   cudaStream_t stream = nullptr,
+                                   const float* exposure_prior = nullptr,
+                                   const float* exposure_prior_mask = nullptr);
 
     // Initialize parameters to identity
     void launch_ppisp_init_identity(float* exposure, float* vignetting, float* color, float* crf, int num_cameras,

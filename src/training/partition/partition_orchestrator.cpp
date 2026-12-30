@@ -875,7 +875,7 @@ namespace geosun::splat::training::partition {
 
         // 2. stage1_config_hash
         {
-            constexpr std::uint32_t kStage1AlgoVersion = 2u;
+            constexpr std::uint32_t kStage1AlgoVersion = 3u;
             std::uint64_t h = kFnv1a64Offset;
             fnv1a_mix_pod(h, kStage1AlgoVersion);
             fnv1a_mix_pod(h, config.stage1_max_width);

@@ -1576,7 +1576,9 @@ namespace geosun::splat::training {
         const gsplat_lfs::FusedScatterPostBwd* mrnf_fused_post_bwd,
         bool* out_mrnf_fused_applied,
         const geosun::splat::core::Tensor& normal_prior,
-        const bool couple_normal_alpha) {
+        const bool couple_normal_alpha,
+        const core::Tensor& solid_surface_depth,
+        const core::Tensor& solid_surface_weight) {
         if (out_mrnf_fused_applied != nullptr) {
             *out_mrnf_fused_applied = false;
         }
@@ -1612,7 +1614,7 @@ namespace geosun::splat::training {
             for (const core::Tensor* gradient :
                  {static_cast<const core::Tensor*>(&grad_image), &grad_alpha, &grad_depth, &grad_normal, &grad_depth_sq,
                   &grad_median_depth, &free_space_limit, &free_space_weight, &grad_depth_value_only,
-                  &normal_prior}) {
+                  &normal_prior, &solid_surface_depth, &solid_surface_weight}) {
                 if (gradient->is_valid() && gradient->numel() > 0) {
                     gradient->sync_to_stream(stream);
                 }
@@ -1777,7 +1779,9 @@ namespace geosun::splat::training {
                 ((grad_depth_value_only.is_valid() && grad_depth_value_only.numel() > 0) ||
                  (ctx.median_ids_ptr != nullptr && grad_median_depth.is_valid() && grad_median_depth.numel() > 0) ||
                  (free_space_limit.is_valid() && free_space_limit.numel() > 0 &&
-                  free_space_weight.is_valid() && free_space_weight.numel() > 0));
+                  free_space_weight.is_valid() && free_space_weight.numel() > 0) ||
+                 (solid_surface_depth.is_valid() && solid_surface_depth.numel() > 0 &&
+                  solid_surface_weight.is_valid() && solid_surface_weight.numel() > 0));
             const bool fused_edge_scoring =
                 mrnf_fused_post_bwd != nullptr &&
                 mrnf_fused_post_bwd->mrnf_fold &&
@@ -2132,6 +2136,18 @@ namespace geosun::splat::training {
                     core::pin_operands({&free_space_limit, &free_space_weight});
                     extra_depth.free_space_limit = free_space_limit.ptr<float>();
                     extra_depth.free_space_weight = free_space_weight.ptr<float>();
+                }
+                if (solid_surface_depth.is_valid() && solid_surface_depth.numel() > 0 &&
+                    solid_surface_weight.is_valid() && solid_surface_weight.numel() > 0) {
+                    LFS_ASSERT_MSG(solid_surface_depth.numel() == static_cast<size_t>(H) * W &&
+                                       solid_surface_weight.numel() == static_cast<size_t>(H) * W &&
+                                       solid_surface_depth.is_contiguous() && solid_surface_weight.is_contiguous() &&
+                                       solid_surface_depth.device() == core::Device::CUDA &&
+                                       solid_surface_weight.device() == core::Device::CUDA,
+                                   "GUT solid-surface buffer shape/device mismatch");
+                    core::pin_operands({&solid_surface_depth, &solid_surface_weight});
+                    extra_depth.solid_surface_depth = solid_surface_depth.ptr<float>();
+                    extra_depth.solid_surface_weight = solid_surface_weight.ptr<float>();
                 }
             }
 

@@ -1613,6 +1613,129 @@ namespace geosun::splat::training::kernels {
                 free_space_weight_out[idx] = weight_out;
             }
         }
+
+        template <bool Weighted, bool HasRayGrid>
+        __global__ void build_solid_surface_guard_map_kernel(
+            const float* __restrict__ target_depth,
+            const float* __restrict__ rendered_depth_accum,
+            const float* __restrict__ rendered_alpha_accum,
+            const float* __restrict__ median_depth,
+            const float* __restrict__ pixel_weight,
+            const uint8_t* __restrict__ mask_u8,
+            const float* __restrict__ mask_f32,
+            const bool mask_segment_and_ignore,
+            const bool mask_ignore,
+            float* __restrict__ solid_surface_depth_out,
+            float* __restrict__ solid_surface_weight_out,
+            const int width,
+            const int height,
+            const float a,
+            const float b,
+            const float base_weight,
+            const DepthRayGrid ray_grid) {
+            const size_t num_pixels = static_cast<size_t>(width) * height;
+            const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (idx >= num_pixels) {
+                return;
+            }
+            float depth_out = 0.0f;
+            float weight_out = 0.0f;
+            const float w = load_pixel_weight<Weighted>(pixel_weight, idx);
+            if (w > 0.0f && a > 0.0f && base_weight > 0.0f && target_depth != nullptr) {
+                bool mask_ok = true;
+                if (mask_segment_and_ignore) {
+                    if (mask_u8 != nullptr) {
+                        mask_ok = (mask_u8[idx] > kMaskSolidByteMin);
+                    } else if (mask_f32 != nullptr) {
+                        mask_ok = (mask_f32[idx] > kMaskSolidMin);
+                    } else {
+                        mask_ok = false;
+                    }
+                } else if (mask_ignore) {
+                    if (mask_u8 != nullptr) {
+                        mask_ok = (mask_u8[idx] > 0u);
+                    } else if (mask_f32 != nullptr) {
+                        mask_ok = (mask_f32[idx] > 0.5f);
+                    }
+                }
+                if (mask_ok) {
+                    const float tc = target_depth[idx];
+                    const float dc = a * tc + b;
+                    if (tc >= kMetricMinTargetCode && isfinite(tc) &&
+                        dc >= kMetricMinTargetDepth && isfinite(dc)) {
+                        const int x = static_cast<int>(idx % width);
+                        const int y = static_cast<int>(idx / width);
+                        const float nb_tol = fmaxf(0.20f, 0.12f * dc);
+                        int consistent_neighbors = 0;
+                        for (int dy = -1; dy <= 1; ++dy) {
+                            const int ny = y + dy;
+                            if (ny < 0 || ny >= height)
+                                continue;
+                            for (int dx = -1; dx <= 1; ++dx) {
+                                if (dx == 0 && dy == 0)
+                                    continue;
+                                const int nx = x + dx;
+                                if (nx < 0 || nx >= width)
+                                    continue;
+                                const size_t nidx = static_cast<size_t>(ny) * width + nx;
+                                const float tn = target_depth[nidx];
+                                if (!(tn >= kMetricMinTargetCode) || !isfinite(tn))
+                                    continue;
+                                const float dn = a * tn + b;
+                                if (dn >= kMetricMinTargetDepth && isfinite(dn) &&
+                                    fabsf(dn - dc) <= nb_tol) {
+                                    ++consistent_neighbors;
+                                }
+                            }
+                        }
+                        if (consistent_neighbors >= 2) {
+                            float d_surf = dc;
+                            if constexpr (HasRayGrid) {
+                                const float ray_len = ray_grid.ray_length(x, y);
+                                if (ray_len > 0.0f) {
+                                    d_surf /= ray_len;
+                                }
+                            }
+                            if (d_surf >= kMetricMinTargetDepth && isfinite(d_surf)) {
+                                const float alpha_raw = rendered_alpha_accum[idx];
+                                const float alpha = isfinite(alpha_raw) ? fminf(fmaxf(alpha_raw, 0.0f), 1.0f) : 0.0f;
+                                const float s1_raw = rendered_depth_accum[idx];
+                                const float d_exp = (alpha > 0.05f && isfinite(s1_raw) && s1_raw > 0.0f)
+                                                        ? (s1_raw / alpha)
+                                                        : 0.0f;
+                                const float d_med_raw = median_depth != nullptr ? median_depth[idx] : 0.0f;
+                                const float d_med = (isfinite(d_med_raw) && d_med_raw > 0.0f) ? d_med_raw : 0.0f;
+                                const float pen_tol = fmaxf(0.18f, 0.10f * d_surf);
+                                const float pen_scale = fmaxf(0.30f, 0.25f * d_surf);
+                                const float exp_pen =
+                                    (d_exp > d_surf + pen_tol)
+                                        ? fminf(1.0f, (d_exp - (d_surf + pen_tol)) / pen_scale)
+                                        : 0.0f;
+                                const float med_pen =
+                                    (d_med > d_surf + pen_tol)
+                                        ? fminf(1.0f, (d_med - (d_surf + pen_tol)) / pen_scale)
+                                        : 0.0f;
+                                // Only rescue severe sky-backed transparency holes (alpha < 0.65),
+                                // never healthy 0.65..0.90 surfaces whose depth already matches LAS.
+                                const float alpha_pen =
+                                    (alpha < 0.65f) ? fminf(1.0f, (0.65f - alpha) / 0.45f) : 0.0f;
+                                const float severity = fmaxf(fmaxf(exp_pen, med_pen), alpha_pen);
+                                if (severity > 0.0f) {
+                                    depth_out = d_surf;
+                                    weight_out = base_weight * w * severity;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (solid_surface_depth_out != nullptr) {
+                solid_surface_depth_out[idx] = depth_out;
+            }
+            if (solid_surface_weight_out != nullptr) {
+                solid_surface_weight_out[idx] = weight_out;
+            }
+        }
     } // namespace
 
     void launch_depth_loss(
@@ -1829,6 +1952,57 @@ namespace geosun::splat::training::kernels {
             }
         }
         LFS_CUDA_LAUNCH_CHECK(stream, "training.build_free_space_map");
+    }
+
+    void launch_build_solid_surface_guard_map(
+        const float* target_depth,
+        const float* rendered_depth_accum,
+        const float* rendered_alpha_accum,
+        const float* median_depth,
+        const int width,
+        const int height,
+        const float anchor_scale,
+        const float anchor_shift,
+        const float weight,
+        float* solid_surface_depth_out,
+        float* solid_surface_weight_out,
+        cudaStream_t stream,
+        const float* pixel_weight,
+        const DepthRayGrid* ray_grid,
+        const uint8_t* mask_u8,
+        const float* mask_f32,
+        const bool mask_segment_and_ignore,
+        const bool mask_ignore) {
+        stream = resolve_stream(stream);
+        const size_t num_pixels = static_cast<size_t>(width) * height;
+        if (num_pixels == 0) {
+            return;
+        }
+        const int blocks = static_cast<int>((num_pixels + kThreadsPerBlock - 1) / kThreadsPerBlock);
+        const float base_weight = weight / static_cast<float>(num_pixels);
+        const DepthRayGrid grid = ray_grid ? *ray_grid : DepthRayGrid{};
+        auto launch = [&]<bool kW, bool kR>() {
+            build_solid_surface_guard_map_kernel<kW, kR><<<blocks, kThreadsPerBlock, 0, stream>>>(
+                target_depth, rendered_depth_accum, rendered_alpha_accum, median_depth,
+                kW ? pixel_weight : nullptr, mask_u8, mask_f32,
+                mask_segment_and_ignore, mask_ignore,
+                solid_surface_depth_out, solid_surface_weight_out,
+                width, height, anchor_scale, anchor_shift, base_weight, grid);
+        };
+        if (pixel_weight) {
+            if (ray_grid) {
+                launch.template operator()<true, true>();
+            } else {
+                launch.template operator()<true, false>();
+            }
+        } else {
+            if (ray_grid) {
+                launch.template operator()<false, true>();
+            } else {
+                launch.template operator()<false, false>();
+            }
+        }
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.build_solid_surface_guard_map");
     }
 
 } // namespace geosun::splat::training::kernels

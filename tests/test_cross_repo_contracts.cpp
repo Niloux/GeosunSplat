@@ -1318,4 +1318,105 @@ namespace {
         }
     }
 
+    TEST(CrossRepoContractsTest, SceneBundlePhotometricActiveLightFlagsAndV2V3ResidualEvRoundtrip) {
+        using geosun::splat::io::SceneBundle;
+        ScopedTempDir root("scene_bundle_photo_flags");
+
+        // 1) v3 roundtrip with photometric/active-light flags + finite and NaN residual_ev + Inf rejection.
+        for (const uint32_t fl : {
+                 static_cast<uint32_t>(SceneBundle::kFlagHasPhotometricInfo),
+                 static_cast<uint32_t>(SceneBundle::kFlagHasPhotometricInfo | SceneBundle::kFlagActiveLight),
+             }) {
+            SceneBundle b;
+            b.flags = fl;
+            b.registered_images = 2u;
+            b.selected_images = 2u;
+            SceneBundle::ImageRecord r0;
+            r0.name = "L/0001.JPG";
+            r0.camera_id = 1;
+            r0.image_id = 1u;
+            r0.residual_ev = 4.16f;
+            SceneBundle::ImageRecord r1;
+            r1.name = "R/0002.JPG";
+            r1.camera_id = 2;
+            r1.image_id = 2u;
+            EXPECT_TRUE(std::isnan(r1.residual_ev));
+            b.images = {r0, r1};
+
+            const auto p = root.path / std::format("scene_v3_{}.dat", fl);
+            const auto wr = geosun::splat::io::write_scene_bundle(p, b);
+            ASSERT_TRUE(wr.has_value()) << wr.error();
+            const auto loaded = geosun::splat::io::read_scene_bundle(p);
+            ASSERT_TRUE(loaded.has_value()) << loaded.error();
+            EXPECT_EQ(loaded->flags, fl);
+            ASSERT_EQ(loaded->images.size(), 2u);
+            EXPECT_NEAR(loaded->images[0].residual_ev, 4.16f, 1e-6f);
+            EXPECT_TRUE(std::isnan(loaded->images[1].residual_ev));
+
+            // Infinite residual_ev must be rejected on write.
+            SceneBundle bad_inf = b;
+            bad_inf.images[0].residual_ev = std::numeric_limits<float>::infinity();
+            EXPECT_FALSE(geosun::splat::io::write_scene_bundle(root.path / "bad_inf.dat", bad_inf).has_value());
+        }
+
+        // 2) Legacy v2 scene.dat backward compatibility: reads cleanly and yields NaN residual_ev.
+        {
+            std::vector<uint8_t> buf;
+            auto append = [&buf](const auto& v) {
+                const size_t off = buf.size();
+                buf.resize(off + sizeof(v));
+                std::memcpy(buf.data() + off, &v, sizeof(v));
+            };
+            const uint32_t magic = SceneBundle::kMagic;
+            const uint32_t version_v2 = 2u;
+            const uint32_t flags = SceneBundle::kFlagHasPhotometricInfo | SceneBundle::kFlagHasBlurWeights;
+            const uint32_t one32 = 1u;
+            const uint32_t zero32 = 0u;
+            const uint64_t zero64 = 0ULL;
+            const double zero_d = 0.0;
+            append(magic);
+            append(version_v2);
+            append(flags);
+            append(one32);
+            append(one32);
+            append(zero64);
+            append(zero64);
+            for (int i = 0; i < 9; ++i)
+                append(zero_d);
+            append(zero32);
+            append(one32);
+            const std::string name = "L/legacy.JPG";
+            const uint16_t name_len = static_cast<uint16_t>(name.size());
+            append(name_len);
+            buf.insert(buf.end(), name.begin(), name.end());
+            const int32_t cam_id = 1;
+            const uint32_t img_id = 1u;
+            const float blur_w = 0.75f;
+            const float dmin = 1.0f;
+            const float dmax = 20.0f;
+            append(cam_id);
+            append(img_id);
+            append(blur_w);
+            append(dmin);
+            append(dmax);
+            for (int i = 0; i < 9; ++i)
+                append(zero_d);
+            const uint64_t hash = geosun::splat::io::detail::scene_bundle_fnv1a64(buf.data(), buf.size());
+            append(hash);
+
+            const auto p_v2 = root.path / "scene_v2_legacy.dat";
+            std::ofstream os(p_v2, std::ios::binary | std::ios::trunc);
+            os.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+            os.close();
+
+            const auto loaded = geosun::splat::io::read_scene_bundle(p_v2);
+            ASSERT_TRUE(loaded.has_value()) << loaded.error();
+            EXPECT_EQ(loaded->flags, flags);
+            ASSERT_EQ(loaded->images.size(), 1u);
+            EXPECT_EQ(loaded->images[0].name, name);
+            EXPECT_FLOAT_EQ(loaded->images[0].blur_weight, 0.75f);
+            EXPECT_TRUE(std::isnan(loaded->images[0].residual_ev));
+        }
+    }
+
 } // namespace

@@ -363,7 +363,10 @@ namespace geosun::splat::training::kernels {
                                               ColorPPISPParams* __restrict__ grad_color_params,
                                               float* grad_rgb_in, float* aux_grad_io,
                                               int camera_idx, int frame_idx,
-                                              bool mask_aux_lt_one = false) {
+                                              bool mask_aux_lt_one = false,
+                                              float exposure_bleach_reg = 0.0f,
+                                              const float* __restrict__ fg_alpha_hw = nullptr,
+                                              int full_num_pixels = 0) {
         (void)num_cameras;
         (void)num_frames;
         constexpr int WARP_SIZE = 32;
@@ -378,11 +381,13 @@ namespace geosun::splat::training::kernels {
 
         __shared__ float s_exp_factor;
         __shared__ int s_exp_has_grad;
+        __shared__ float s_bleach_per_px;
         __shared__ float3x3 s_H;
         __shared__ float3x3 s_H_T;
         __shared__ VignettingChannelParams s_vig[3];
         __shared__ int s_vig_non_identity;
         if (tid == 0) {
+            s_bleach_per_px = 0.0f;
             if (frame_idx != -1) {
                 const float exp_raw = exposure_params[frame_idx];
                 s_exp_factor = exp2f(ppisp_exposure_value(exp_raw));
@@ -391,6 +396,13 @@ namespace geosun::splat::training::kernels {
                                   exp_raw < PPISP_MAX_EXPOSURE_EV)
                                      ? 1
                                      : 0;
+                if constexpr (AccumParams && LinearLight) {
+                    const int norm_pixels = (full_num_pixels > 0) ? full_num_pixels : num_pixels;
+                    if (exposure_bleach_reg > 0.0f && s_exp_has_grad && exp_raw < 0.0f && norm_pixels > 0) {
+                        s_bleach_per_px =
+                            exposure_bleach_reg * fminf(-exp_raw, 1.0f) / static_cast<float>(norm_pixels);
+                    }
+                }
                 const float3x3 H = ppisp_compute_homography(&color_params[frame_idx]);
                 s_H = H;
                 s_H_T = ppisp_transpose(H);
@@ -613,6 +625,19 @@ namespace geosun::splat::training::kernels {
                             const float grad_exp_px = ppisp_dot(main_grad, rgb_after_exp) * 0.69314718f;
                             if (isfinite(grad_exp_px))
                                 grad_exposure_local += grad_exp_px;
+                            if constexpr (LinearLight) {
+                                if (s_bleach_per_px > 0.0f) {
+                                    const bool fg_ok = (fg_alpha_hw == nullptr) || (fg_alpha_hw[idx] > 0.5f);
+                                    if (fg_ok) {
+                                        const float c_max =
+                                            fmaxf(rgb_srgb_input.x, fmaxf(rgb_srgb_input.y, rgb_srgb_input.z));
+                                        if (c_max > 0.85f && isfinite(c_max)) {
+                                            const float ex = fminf(c_max - 0.85f, 1.0f);
+                                            grad_exposure_local -= s_bleach_per_px * (ex * ex);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     main_grad = main_grad * s_exp_factor;
@@ -907,37 +932,89 @@ namespace geosun::splat::training::kernels {
         }
     }
 
-    // Per-frame ZCA color latent L2.
-    __global__ void ppisp_frame_reg_kernel(const float* __restrict__ color_params,
+    // Optional prior-centered Charbonnier anchor (stabilizing weakly-connected regional gauge
+    // nullspaces without pulling valid +EV frames toward 0 or resisting bad-frame absorption)
+    // and ZCA color latent L2.
+    __global__ void ppisp_frame_reg_kernel(const float* __restrict__ exposure_params,
+                                           float* __restrict__ exposure_grad,
+                                           const float* __restrict__ color_params,
                                            float* __restrict__ color_grad,
                                            float* __restrict__ loss,
                                            const int num_frames,
                                            const float w_color_l2,
-                                           const int active_frame_idx) {
+                                           const int active_frame_idx,
+                                           const float w_exp_prior,
+                                           const float* __restrict__ exposure_prior,
+                                           const float* __restrict__ exposure_prior_mask) {
         using BlockReduce = cub::BlockReduce<float, PPISP_BLOCK_SIZE>;
         __shared__ typename BlockReduce::TempStorage temp;
 
-        if (w_color_l2 <= 0.0f || !color_params || num_frames <= 0)
+        const bool use_prior =
+            (w_exp_prior > 0.0f && exposure_prior != nullptr && exposure_prior_mask != nullptr);
+        if (num_frames <= 0 || (w_color_l2 <= 0.0f && !use_prior))
             return;
+
+        constexpr float kExpPriorDelta = 0.25f;
+
+        auto prior_term_loss = [w_exp_prior](const float diff) -> float {
+            return w_exp_prior * (sqrtf(diff * diff + kExpPriorDelta * kExpPriorDelta) - kExpPriorDelta);
+        };
+        auto prior_term_grad = [w_exp_prior](const float diff) -> float {
+            return w_exp_prior * (diff / sqrtf(diff * diff + kExpPriorDelta * kExpPriorDelta));
+        };
+
         if (active_frame_idx >= 0) {
-            if (color_grad && active_frame_idx < num_frames && threadIdx.x < 8) {
-                const int col_idx = active_frame_idx * 8 + static_cast<int>(threadIdx.x);
-                const float c = ppisp_finite_or_zero(color_params[col_idx]);
-                color_grad[col_idx] += (2.0f * w_color_l2 * 0.125f) * c;
+            if (active_frame_idx < num_frames) {
+                if (use_prior && exposure_params && exposure_grad && threadIdx.x == 0) {
+                    const float e = ppisp_finite_or_zero(exposure_params[active_frame_idx]);
+                    if (exposure_prior_mask[active_frame_idx] > 0.5f) {
+                        const float p = exposure_prior[active_frame_idx];
+                        if (isfinite(p)) {
+                            const float g_acc = prior_term_grad(e - p);
+                            if (g_acc != 0.0f) {
+                                exposure_grad[active_frame_idx] += g_acc;
+                            }
+                        }
+                    }
+                }
+                if (w_color_l2 > 0.0f && color_params && color_grad && threadIdx.x < 8) {
+                    const int col_idx = active_frame_idx * 8 + static_cast<int>(threadIdx.x);
+                    const float c = ppisp_finite_or_zero(color_params[col_idx]);
+                    color_grad[col_idx] += (2.0f * w_color_l2 * 0.125f) * c;
+                }
             }
             if (!loss)
                 return;
         }
-        const int total = num_frames * 8;
-        const float inv_total = 1.0f / static_cast<float>(total);
-        const float g_scale = 2.0f * w_color_l2 * inv_total;
+
         float local_loss = 0.0f;
-        for (int i = static_cast<int>(threadIdx.x); i < total; i += PPISP_BLOCK_SIZE) {
-            const float c = ppisp_finite_or_zero(color_params[i]);
-            if (loss)
-                local_loss += w_color_l2 * c * c * inv_total;
-            if (color_grad && active_frame_idx < 0)
-                color_grad[i] += g_scale * c;
+        if (use_prior && exposure_params) {
+            const float inv_frames = 1.0f / static_cast<float>(num_frames);
+            for (int f = static_cast<int>(threadIdx.x); f < num_frames; f += PPISP_BLOCK_SIZE) {
+                if (exposure_prior_mask[f] > 0.5f) {
+                    const float p = exposure_prior[f];
+                    if (isfinite(p)) {
+                        const float e = ppisp_finite_or_zero(exposure_params[f]);
+                        const float diff = e - p;
+                        if (loss)
+                            local_loss += prior_term_loss(diff) * inv_frames;
+                        if (exposure_grad && active_frame_idx < 0)
+                            exposure_grad[f] += prior_term_grad(diff) * inv_frames;
+                    }
+                }
+            }
+        }
+        if (w_color_l2 > 0.0f && color_params) {
+            const int total = num_frames * 8;
+            const float inv_total = 1.0f / static_cast<float>(total);
+            const float g_scale = 2.0f * w_color_l2 * inv_total;
+            for (int i = static_cast<int>(threadIdx.x); i < total; i += PPISP_BLOCK_SIZE) {
+                const float c = ppisp_finite_or_zero(color_params[i]);
+                if (loss)
+                    local_loss += w_color_l2 * c * c * inv_total;
+                if (color_grad && active_frame_idx < 0)
+                    color_grad[i] += g_scale * c;
+            }
         }
         if (loss) {
             const float block_loss = BlockReduce(temp).Sum(local_loss);
@@ -946,23 +1023,48 @@ namespace geosun::splat::training::kernels {
         }
     }
 
-    __global__ void ppisp_project_mean_kernel(float* __restrict__ exposure, float* __restrict__ color, int n) {
+    __global__ void ppisp_project_mean_kernel(float* __restrict__ exposure,
+                                              float* __restrict__ color,
+                                              const float* __restrict__ exposure_prior,
+                                              const float* __restrict__ exposure_prior_mask,
+                                              int n) {
         using BlockReduce = cub::BlockReduce<float, PPISP_BLOCK_SIZE>;
         __shared__ typename BlockReduce::TempStorage temp;
         __shared__ float smean;
         __shared__ float col_mean[8];
 
         if (blockIdx.x == 0) {
-            float local = 0.0f;
-            for (int i = static_cast<int>(threadIdx.x); i < n; i += PPISP_BLOCK_SIZE)
-                local += exposure[i];
-            const float sum = BlockReduce(temp).Sum(local);
+            const bool use_prior = (exposure_prior != nullptr && exposure_prior_mask != nullptr);
+            float local_sum = 0.0f;
+            float local_cnt = 0.0f;
+            for (int i = static_cast<int>(threadIdx.x); i < n; i += PPISP_BLOCK_SIZE) {
+                const float e = exposure[i];
+                if (!isfinite(e))
+                    continue;
+                if (use_prior) {
+                    if (exposure_prior_mask[i] > 0.5f) {
+                        const float p = exposure_prior[i];
+                        if (isfinite(p)) {
+                            local_sum += (e - p);
+                            local_cnt += 1.0f;
+                        }
+                    }
+                } else {
+                    local_sum += e;
+                    local_cnt += 1.0f;
+                }
+            }
+            const float sum = BlockReduce(temp).Sum(local_sum);
+            __syncthreads();
+            const float cnt = BlockReduce(temp).Sum(local_cnt);
             if (threadIdx.x == 0)
-                smean = n > 0 ? sum / static_cast<float>(n) : 0.0f;
+                smean = (cnt > 0.0f) ? (sum / cnt) : 0.0f;
             __syncthreads();
             const float mean = smean;
-            for (int i = static_cast<int>(threadIdx.x); i < n; i += PPISP_BLOCK_SIZE)
-                exposure[i] -= mean;
+            if (mean != 0.0f && isfinite(mean)) {
+                for (int i = static_cast<int>(threadIdx.x); i < n; i += PPISP_BLOCK_SIZE)
+                    exposure[i] -= mean;
+            }
         } else {
             for (int c = 0; c < 8; ++c) {
                 float local = 0.0f;
@@ -1118,7 +1220,10 @@ namespace geosun::splat::training::kernels {
                                    float* grad_vignetting_params, float* grad_color_params,
                                    float* grad_rgb_in, int height, int width, int num_cameras, int num_frames,
                                    int camera_idx, int frame_idx, cudaStream_t stream,
-                                   bool clamp_without_crf, bool linear_light) {
+                                   bool clamp_without_crf, bool linear_light,
+                                   float exposure_bleach_reg,
+                                   const float* fg_alpha_hw,
+                                   int full_num_pixels) {
         stream = resolve_stream(stream);
         int num_pixels = height * width;
         if (num_pixels <= 0)
@@ -1139,7 +1244,7 @@ namespace geosun::splat::training::kernels {
                     grad_exposure_params,
                     reinterpret_cast<VignettingChannelParams*>(grad_vignetting_params),
                     reinterpret_cast<ColorPPISPParams*>(grad_color_params), grad_rgb_in, nullptr,
-                    camera_idx, frame_idx, false);
+                    camera_idx, frame_idx, false, exposure_bleach_reg, fg_alpha_hw, full_num_pixels);
         };
         auto dispatch_lin = [&](auto clamp_tag, auto accum_tag, auto vig_tag) {
             if (linear_light)
@@ -1172,7 +1277,8 @@ namespace geosun::splat::training::kernels {
                                         int height, int width, int num_cameras, int num_frames,
                                         int camera_idx, int frame_idx, cudaStream_t stream,
                                         bool clamp_main, bool clamp_aux, bool mask_aux_lt_one,
-                                        bool linear_light) {
+                                        bool linear_light, float exposure_bleach_reg,
+                                        const float* fg_alpha_hw, int full_num_pixels) {
         stream = resolve_stream(stream);
         int num_pixels = height * width;
         if (num_pixels <= 0)
@@ -1193,7 +1299,7 @@ namespace geosun::splat::training::kernels {
                     grad_exposure_params,
                     reinterpret_cast<VignettingChannelParams*>(grad_vignetting_params),
                     reinterpret_cast<ColorPPISPParams*>(grad_color_params), grad_rgb_in, aux_grad_io,
-                    camera_idx, frame_idx, mask_aux_lt_one);
+                    camera_idx, frame_idx, mask_aux_lt_one, exposure_bleach_reg, fg_alpha_hw, full_num_pixels);
         };
         auto dispatch_lin = [&](auto clamp_main_tag, auto clamp_aux_tag, auto accum_tag, auto vig_tag) {
             if (linear_light)
@@ -1245,23 +1351,35 @@ namespace geosun::splat::training::kernels {
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP batched Adam update kernel launch failed");
     }
 
-    void launch_ppisp_frame_reg(const float* color_params, float* color_grad,
+    void launch_ppisp_frame_reg(const float* exposure_params, float* exposure_grad,
+                                const float* color_params, float* color_grad,
                                 float* loss, int num_frames,
                                 float color_l2_weight,
-                                cudaStream_t stream, int active_frame_idx) {
-        if (num_frames <= 0 || color_l2_weight <= 0.0f)
+                                cudaStream_t stream, int active_frame_idx,
+                                float exposure_prior_reg_weight,
+                                const float* exposure_prior,
+                                const float* exposure_prior_mask) {
+        const bool use_prior =
+            (exposure_prior_reg_weight > 0.0f && exposure_prior != nullptr && exposure_prior_mask != nullptr);
+        if (num_frames <= 0 || (color_l2_weight <= 0.0f && !use_prior))
             return;
         stream = resolve_stream(stream);
         ppisp_frame_reg_kernel<<<1, PPISP_BLOCK_SIZE, 0, stream>>>(
-            color_params, color_grad, loss, num_frames, color_l2_weight, active_frame_idx);
+            exposure_params, exposure_grad, color_params, color_grad, loss, num_frames,
+            color_l2_weight, active_frame_idx,
+            exposure_prior_reg_weight, exposure_prior, exposure_prior_mask);
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP frame reg kernel launch failed");
     }
 
-    void launch_ppisp_project_mean(float* exposure_params, float* color_params, int num_frames, cudaStream_t stream) {
+    void launch_ppisp_project_mean(float* exposure_params, float* color_params, int num_frames,
+                                   cudaStream_t stream,
+                                   const float* exposure_prior,
+                                   const float* exposure_prior_mask) {
         if (num_frames <= 0)
             return;
         stream = resolve_stream(stream);
-        ppisp_project_mean_kernel<<<2, PPISP_BLOCK_SIZE, 0, stream>>>(exposure_params, color_params, num_frames);
+        ppisp_project_mean_kernel<<<2, PPISP_BLOCK_SIZE, 0, stream>>>(
+            exposure_params, color_params, exposure_prior, exposure_prior_mask, num_frames);
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP project_mean kernel launch failed");
     }
 

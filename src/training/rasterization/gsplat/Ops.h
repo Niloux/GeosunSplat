@@ -533,12 +533,14 @@ namespace gsplat_lfs {
         const float* v_median_depth = nullptr;     // [C, H, W]
         const int32_t* median_ids = nullptr;       // [C, H, W] isect_idx from forward (-1 if none)
         const float* median_deltas = nullptr;      // [C, H, W] (d_m - d_{m-1}) from forward (0 if first splat)
-        const float* free_space_limit = nullptr;   // [C, H, W] >0 empty-ray depth limit (0 = off)
-        const float* free_space_weight = nullptr;  // [C, H, W] per-pixel uniform 1x opacity suppression weight
-        const float* v_depth_value_only = nullptr; // [C, H, W] depth gradient kept off opacity/transmittance
-        bool value_only_depth_channel = false;     // keep kDepthChannel off opacity/transmittance (ED/RGB_ED)
-        bool value_only_normal_grad = false;       // keep normal channels (4..6) off opacity/transmittance
-        bool value_only_median_alpha = false;      // keep median depth off opacity/transmittance
+        const float* free_space_limit = nullptr;     // [C, H, W] >0 empty-ray depth limit (0 = off)
+        const float* free_space_weight = nullptr;    // [C, H, W] per-pixel uniform 1x opacity suppression weight
+        const float* solid_surface_depth = nullptr;  // [C, H, W] >0 verified LAS foreground depth when hollowing (0 = off)
+        const float* solid_surface_weight = nullptr; // [C, H, W] per-pixel solid-shell opacity protection weight
+        const float* v_depth_value_only = nullptr;   // [C, H, W] depth gradient kept off opacity/transmittance
+        bool value_only_depth_channel = false;       // keep kDepthChannel off opacity/transmittance (ED/RGB_ED)
+        bool value_only_normal_grad = false;         // keep normal channels (4..6) off opacity/transmittance
+        bool value_only_median_alpha = false;        // keep median depth off opacity/transmittance
 
 #ifdef __CUDACC__
         __host__ __device__
@@ -553,12 +555,18 @@ namespace gsplat_lfs {
 #ifdef __CUDACC__
         __host__ __device__
 #endif
+        [[nodiscard]] bool has_solid_surface() const {
+            return solid_surface_depth != nullptr && solid_surface_weight != nullptr;
+        }
+#ifdef __CUDACC__
+        __host__ __device__
+#endif
         [[nodiscard]] bool has_value_only_depth() const { return v_depth_value_only != nullptr; }
 #ifdef __CUDACC__
         __host__ __device__
 #endif
         [[nodiscard]] bool enabled() const {
-            return has_median() || has_free_space() ||
+            return has_median() || has_free_space() || has_solid_surface() ||
                    has_value_only_depth() || value_only_depth_channel ||
                    value_only_median_alpha;
         }
@@ -576,6 +584,31 @@ namespace gsplat_lfs {
         return (fs_lim > 0.0f && fs_weight > 0.0f && depth > 0.0f && depth < fs_lim)
                    ? fs_weight
                    : 0.0f;
+    }
+
+#ifdef __CUDACC__
+    __host__ __device__ __forceinline__
+#else
+    inline
+#endif
+    float solid_surface_opacity_pull(
+        const float depth,
+        const float surf_d,
+        const float surf_weight,
+        const float opac) {
+        if (!(surf_d > 0.0f && surf_weight > 0.0f && depth > 0.0f &&
+              opac >= 0.03f && opac < 0.85f)) {
+            return 0.0f;
+        }
+        const float half_shell = fmaxf(0.08f, 0.04f * surf_d);
+        const float dist = fabsf(depth - surf_d);
+        if (dist >= half_shell) {
+            return 0.0f;
+        }
+        const float shell_w = 1.0f - dist / half_shell;
+        const float opac_room = 0.85f - opac;
+        const float low_opac_boost = (opac < 0.20f) ? (0.20f / fmaxf(opac, 0.08f)) : 1.0f;
+        return surf_weight * shell_w * opac_room * low_opac_boost;
     }
 
     void rasterize_to_pixels_from_world_3dgs_bwd(

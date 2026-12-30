@@ -56,11 +56,13 @@ namespace geosun::splat::training {
         double final_lr_factor = 0.01;
 
         // Regularization weights (matching Python PPISP)
-        float exposure_mean = 1.0f; // Encourage exposure mean ~ 0 (resolve SH ambiguity)
-        float color_mean = 1.0f;    // Encourage color correction mean ~ 0
-        float color_l2 = 0.0f;       // Per-frame L2 penalty on ZCA color latents
-        bool direct_frame_lr = false; // When true, per-frame Adam uses current_lr_ directly without the 0.02 cap
-        bool linear_light = false;    // When true, exposure/vignetting/homography operate in linear light with C1 0.92 highlight soft knee
+        float exposure_mean = 1.0f;       // Encourage exposure mean ~ 0 (resolve SH ambiguity)
+        float color_mean = 1.0f;          // Encourage color correction mean ~ 0
+        float color_l2 = 0.0f;            // Per-frame L2 penalty on ZCA color latents
+        float exposure_prior_reg = 0.0f;  // Gentle Charbonnier residual anchor around valid residual_ev priors (0 on no-prior/active-light)
+        float exposure_bleach_reg = 0.0f; // Anti-bleaching highlight headroom anchor for negative-EV frames (linear_light)
+        bool direct_frame_lr = false;     // When true, per-frame Adam uses current_lr_ directly without the 0.02 cap
+        bool linear_light = false;        // When true, exposure/vignetting/homography operate in linear light with C1 0.92 highlight soft knee
     };
 
     /// Full-width row band of a larger image: vignetting is evaluated in full-image
@@ -168,10 +170,14 @@ namespace geosun::splat::training {
         /// @param camera_id Original COLMAP camera_id (translated internally)
         /// @param uid Original frame UID (translated internally)
         geosun::splat::core::Tensor backward(const geosun::splat::core::Tensor& rgb, const geosun::splat::core::Tensor& grad_output, int camera_id,
-                                   int uid, bool clamp_without_crf = true);
+                                   int uid, bool clamp_without_crf = true,
+                                   const geosun::splat::core::Tensor& fg_alpha = {},
+                                   int full_num_pixels = 0);
         /// Backward pass that overwrites the contiguous grad with the gradient with respect to rgb.
         void backward_in_place(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& grad, int camera_id, int uid,
-                               bool clamp_without_crf = true, bool accum_vignetting = true);
+                               bool clamp_without_crf = true, bool accum_vignetting = true,
+                               const geosun::splat::core::Tensor& fg_alpha = {},
+                               int full_num_pixels = 0);
         /// Backward pass w.r.t. rgb only, leaving exposure/color/vignetting/CRF parameter gradients untouched.
         void backward_rgb_only_in_place(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& grad, int camera_id, int uid,
                                         bool clamp_without_crf = true);
@@ -184,7 +190,19 @@ namespace geosun::splat::training {
                                     bool clamp_main = true,
                                     bool clamp_aux = false,
                                     bool accum_vignetting = true,
-                                    bool mask_aux_lt_one = false);
+                                    bool mask_aux_lt_one = false,
+                                    const geosun::splat::core::Tensor& fg_alpha = {},
+                                    int full_num_pixels = 0);
+
+        /// Sets per-frame exposure priors (from scene.dat v3 residual_ev) on registered frames.
+        /// Frames with finite prior values are initialized to prior_ev (clamped to [-16, 16]),
+        /// marked exposure-initialized (skipping Visit-1 luminance cold-start), and anchored in
+        /// prior-anchored zero-mean gauge projection (`e_i -= mean_valid(e_j - prior_j)`).
+        /// Frames with NaN or omitted UIDs remain uninitialized for Visit-1 cold-start and are
+        /// excluded from the prior mean anchor.
+        void set_exposure_priors(const std::unordered_map<int, float>& uid_to_prior_ev);
+
+        [[nodiscard]] int valid_exposure_prior_count() const noexcept { return valid_exposure_prior_count_; }
 
         /// Visit-1 closed-form scalar exposure initialization for one frame from midtone luminance
         /// of the pre-PPISP composite render (already including background when bg_separate is active).
@@ -244,11 +262,14 @@ namespace geosun::splat::training {
         /// Update learning rate schedule
         void scheduler_step();
 
-        /// Subtract the mean over frames from exposure and colour latents.
+        /// Subtract the global exposure gauge drift (prior-anchored mean_valid(e - prior) when
+        /// valid exposure priors exist, otherwise global mean(e)) and per-channel colour mean.
         void project_mean();
 
         /// Mean per-frame exposure EV (CPU; for eval diagnostics).
         [[nodiscard]] float mean_exposure_ev() const;
+        /// Mean drift (e - prior) over frames with valid exposure priors (0 when no priors).
+        [[nodiscard]] float mean_exposure_drift_vs_prior() const;
         /// RMS of per-frame ZCA color latents (CPU).
         [[nodiscard]] float color_latent_rms() const;
         /// Max absolute mean of the 8 colour offsets after ZCA (CPU; for eval diagnostics).
@@ -329,6 +350,11 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor exposure_exp_avg_;
         geosun::splat::core::Tensor exposure_exp_avg_sq_;
         geosun::splat::core::Tensor exposure_grad_;
+        // Optional per-frame exposure priors from scene.dat v3 residual_ev ([num_frames], CUDA float32)
+        // and validity mask (1.0f for valid prior, 0.0f for missing/NaN).
+        geosun::splat::core::Tensor exposure_prior_;
+        geosun::splat::core::Tensor exposure_prior_mask_;
+        int valid_exposure_prior_count_ = 0;
 
         // Vignetting: [num_cameras, 3, 5] - per-camera per-channel vignetting
         // 5 params: cx, cy, alpha0, alpha1, alpha2

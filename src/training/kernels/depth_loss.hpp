@@ -225,4 +225,32 @@ namespace geosun::splat::training::kernels {
         const DepthRayGrid* ray_grid = nullptr,
         const ExteriorFreeSpaceConfig* exterior_cfg = nullptr);
 
+    // Builds per-pixel LAS solid-surface opacity guard for verified Solid Keep (255) foreground
+    // rays that are actively hollowing/penetrating past the LAS surface into distant background.
+    // Strictly requires:
+    //  - valid metric LAS target_depth with >= 2 depth-consistent 3x3 neighbors,
+    //  - Solid Keep (255) mask band when segment_and_ignore is active (excludes 192 foliage/glass,
+    //    176 exterior, 128 sky, 0 ignore),
+    //  - active ray penetration (rendered d_exp or d_med > d_surf + tol) or severe sky-backed hole (alpha < 0.65).
+    // Self-terminates (emits 0) once the LAS surface seals solid.
+    void launch_build_solid_surface_guard_map(
+        const float* target_depth,
+        const float* rendered_depth_accum,
+        const float* rendered_alpha_accum,
+        const float* median_depth,
+        int width,
+        int height,
+        float anchor_scale,
+        float anchor_shift,
+        float weight,
+        float* solid_surface_depth_out,
+        float* solid_surface_weight_out,
+        cudaStream_t stream = nullptr,
+        const float* pixel_weight = nullptr,
+        const DepthRayGrid* ray_grid = nullptr,
+        const uint8_t* mask_u8 = nullptr,
+        const float* mask_f32 = nullptr,
+        bool mask_segment_and_ignore = false,
+        bool mask_ignore = false);
+
 } // namespace geosun::splat::training::kernels

@@ -13,6 +13,7 @@
 #include <expected>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -21,7 +22,8 @@ namespace geosun::splat::io {
 
     struct SceneBundle {
         static constexpr uint32_t kMagic = 0x31425347u; // "GSB1"
-        static constexpr uint32_t kVersion = 2u;
+        static constexpr uint32_t kMinSupportedVersion = 2u;
+        static constexpr uint32_t kVersion = 3u;
 
         enum Flags : uint32_t {
             kFlagHasCropbox = 1u << 0,
@@ -39,6 +41,8 @@ namespace geosun::splat::io {
             kFlagHasSupervision = 1u << 12,
             kFlagHasSolidMaskBand = 1u << 13,
             kFlagHasInitShards = 1u << 14,
+            kFlagHasPhotometricInfo = 1u << 15,
+            kFlagActiveLight = 1u << 16,
         };
 
         struct RsCamera {
@@ -53,6 +57,8 @@ namespace geosun::splat::io {
             float blur_weight = 1.0f;
             float depth_min_m = 0.0f;
             float depth_max_m = 0.0f;
+            // Per-frame residual EV relative to canonical reference_ev (NaN when unavailable/invalid).
+            float residual_ev = std::numeric_limits<float>::quiet_NaN();
             std::array<double, 3> rs_rotation{};
             std::array<double, 3> rs_velocity{};
             std::array<double, 3> rs_translation{};
@@ -140,7 +146,8 @@ namespace geosun::splat::io {
         uint32_t rs_camera_count = 0;
         uint32_t image_count = 0;
         if (!detail::read_pod_le(buf, off, payload_size, magic) || magic != SceneBundle::kMagic ||
-            !detail::read_pod_le(buf, off, payload_size, version) || version != SceneBundle::kVersion ||
+            !detail::read_pod_le(buf, off, payload_size, version) ||
+            version < SceneBundle::kMinSupportedVersion || version > SceneBundle::kVersion ||
             !detail::read_pod_le(buf, off, payload_size, out.flags) ||
             !detail::read_pod_le(buf, off, payload_size, out.registered_images) ||
             !detail::read_pod_le(buf, off, payload_size, out.selected_images) ||
@@ -176,7 +183,8 @@ namespace geosun::splat::io {
             }
         }
 
-        if (static_cast<uint64_t>(image_count) * 95ULL > static_cast<uint64_t>(payload_size - off)) {
+        const uint64_t min_rec_bytes = (version >= 3u) ? 99ULL : 95ULL;
+        if (static_cast<uint64_t>(image_count) * min_rec_bytes > static_cast<uint64_t>(payload_size - off)) {
             return std::unexpected("Invalid dataset metadata image table size");
         }
         out.images.resize(image_count);
@@ -197,6 +205,14 @@ namespace geosun::splat::io {
                 !std::isfinite(rec.blur_weight) || !std::isfinite(rec.depth_min_m) ||
                 !std::isfinite(rec.depth_max_m)) {
                 return std::unexpected("Invalid dataset metadata image scalars");
+            }
+            if (version >= 3u) {
+                if (!detail::read_pod_le(buf, off, payload_size, rec.residual_ev) ||
+                    std::isinf(rec.residual_ev)) {
+                    return std::unexpected("Invalid dataset metadata image residual_ev");
+                }
+            } else {
+                rec.residual_ev = std::numeric_limits<float>::quiet_NaN();
             }
             for (double& v : rec.rs_rotation) {
                 if (!detail::read_pod_le(buf, off, payload_size, v) || !std::isfinite(v)) {
@@ -265,11 +281,15 @@ namespace geosun::splat::io {
             const size_t off = buf.size();
             buf.resize(off + name_len);
             std::memcpy(buf.data() + off, name.data(), name_len);
+            if (std::isinf(rec.residual_ev)) {
+                return std::unexpected("Invalid dataset metadata residual_ev");
+            }
             detail::append_pod_le(buf, rec.camera_id);
             detail::append_pod_le(buf, rec.image_id);
             detail::append_pod_le(buf, rec.blur_weight);
             detail::append_pod_le(buf, rec.depth_min_m);
             detail::append_pod_le(buf, rec.depth_max_m);
+            detail::append_pod_le(buf, rec.residual_ev);
             for (double v : rec.rs_rotation) {
                 detail::append_pod_le(buf, v);
             }

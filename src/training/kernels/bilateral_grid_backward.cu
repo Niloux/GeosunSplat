@@ -2202,10 +2202,12 @@ namespace geosun::splat::training::kernels {
         }
 
         const float y_fg = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb;
-        // Gauss-Newton sRGB L2 sensitivity weight ||d(PPISP)/d(ev)||_2^2 ~ alpha^2 * (Y_srgb^2 + eps^2):
+        // Gauss-Newton sRGB L2 sensitivity weight ||d(PPISP)/d(ev)||_2^2 ~ alpha^2 * (min(Y_srgb, 0.5)^2 + eps^2):
         // orthogonalizes BilateralGrid against PPISP frame exposure/color on well-lit foreground
-        // surfaces while keeping tiny-radiance dark tunnel mouths (~0.01) decoupled from wall DC.
-        const float omega = (alpha * alpha) * (y_fg * y_fg + 0.03f * 0.03f);
+        // surfaces while keeping tiny-radiance dark tunnel mouths (~0.01) decoupled from wall DC
+        // and preventing a small bleached/glare patch from dominating the zero-DC pivot.
+        const float y_w = fminf(y_fg, 0.50f);
+        const float omega = (alpha * alpha) * (y_w * y_w + 0.03f * 0.03f);
         if (!(omega > 0.0f))
             return;
 

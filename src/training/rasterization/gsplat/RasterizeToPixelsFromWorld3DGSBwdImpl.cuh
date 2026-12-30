@@ -866,6 +866,14 @@ namespace gsplat_lfs {
             (fs_lim > 0.f) ? extra_depth.free_space_weight[static_cast<size_t>(cid) * bwd_pixels + pix_id] : 0.f;
         if (fs_lim > 0.f)
             has_gradient |= (fs_w > 0.f);
+        const float ss_d =
+            (kHasRayDepth && extra_depth.has_solid_surface() && active)
+                ? extra_depth.solid_surface_depth[static_cast<size_t>(cid) * bwd_pixels + pix_id]
+                : 0.f;
+        const float ss_w =
+            (ss_d > 0.f) ? extra_depth.solid_surface_weight[static_cast<size_t>(cid) * bwd_pixels + pix_id] : 0.f;
+        if (ss_d > 0.f)
+            has_gradient |= (ss_w > 0.f);
         const float v_d_vo =
             (kHasRayDepth && extra_depth.has_value_only_depth() && active)
                 ? extra_depth.v_depth_value_only[static_cast<size_t>(cid) * bwd_pixels + pix_id]
@@ -1208,6 +1216,11 @@ namespace gsplat_lfs {
                                 const float fs_opac_gain =
                                     (opac < 0.20f) ? (0.20f / fmaxf(opac, 0.025f)) : 1.0f;
                                 v_opacity_local += (vis * fs_eff) * fs_opac_gain;
+                            } else if (ss_d > 0.f && ss_w > 0.f) {
+                                const float ss_pull = solid_surface_opacity_pull(depth, ss_d, ss_w, opac);
+                                if (ss_pull > 0.f) {
+                                    v_opacity_local -= vis * ss_pull;
+                                }
                             }
                         }
                     }
@@ -1473,6 +1486,7 @@ namespace gsplat_lfs {
         __shared__ float s_median_prev_w[kExtraDepth ? kSplatBwdPixels : 1];
         __shared__ float s_median_upstream[(kExtraDepth && !kValueOnlyGeom) ? kSplatBwdPixels : 1];
         __shared__ float2 s_free[kExtraDepth ? kSplatBwdPixels : 1];
+        __shared__ float2 s_surf_solid[kExtraDepth ? kSplatBwdPixels : 1];
         __shared__ float s_v_depth_vo[kExtraDepth ? kSplatBwdPixels : 1];
         __shared__ float3 s_ray_o[kSplatBwdSub];
         __shared__ float s_ray_dx[kSplatBwdPixels];
@@ -1560,6 +1574,7 @@ namespace gsplat_lfs {
         constexpr uint32_t kFlagVNorm = 1u << 5;
         constexpr uint32_t kFlagVd2 = 1u << 6;
         constexpr uint32_t kFlagNormPrior = 1u << 7;
+        constexpr uint32_t kFlagSurfSolid = 1u << 8;
         uint32_t warp_flags = 0u;
         uint32_t n_active = 0u;
         int32_t bin_max = -1;
@@ -1586,6 +1601,8 @@ namespace gsplat_lfs {
             float v_med = 0.f;
             float fs_lim = 0.f;
             float fs_w = 0.f;
+            float ss_d = 0.f;
+            float ss_w = 0.f;
             float v_d_vo = 0.f;
             float cv_pw_scale = 0.f;
             float err_p = 0.f;
@@ -1636,6 +1653,13 @@ namespace gsplat_lfs {
                             if (fs_lim > 0.f) {
                                 fs_w = extra_depth.free_space_weight[epix];
                                 has_gradient |= (fs_w > 0.f);
+                            }
+                        }
+                        if (extra_depth.has_solid_surface()) {
+                            ss_d = extra_depth.solid_surface_depth[epix];
+                            if (ss_d > 0.f) {
+                                ss_w = extra_depth.solid_surface_weight[epix];
+                                has_gradient |= (ss_w > 0.f);
                             }
                         }
                         if (extra_depth.has_value_only_depth()) {
@@ -1700,6 +1724,7 @@ namespace gsplat_lfs {
                 if (__any_sync(0xffffffffu, active_p && med_id >= 0 && v_med != 0.f)) warp_flags |= kFlagMed;
                 if (__any_sync(0xffffffffu, active_p && fs_lim > 0.f && fs_w > 0.f)) warp_flags |= kFlagFree;
                 if (__any_sync(0xffffffffu, active_p && v_d_vo != 0.f)) warp_flags |= kFlagVdVo;
+                if (__any_sync(0xffffffffu, active_p && ss_d > 0.f && ss_w > 0.f)) warp_flags |= kFlagSurfSolid;
             }
             if constexpr (kUseCv) {
                 if (__any_sync(0xffffffffu, active_p && cv_pw_scale > 0.f)) warp_flags |= kFlagCv;
@@ -1763,6 +1788,7 @@ namespace gsplat_lfs {
                         s_median_upstream[dst] = 0.f;
                     }
                     s_free[dst] = make_float2(fs_lim, fs_w);
+                    s_surf_solid[dst] = make_float2(ss_d, ss_w);
                     s_v_depth_vo[dst] = v_d_vo;
                 }
                 if constexpr (kEdgeScoring) {
@@ -2025,6 +2051,16 @@ namespace gsplat_lfs {
                                     }
                                 }
                                 [[maybe_unused]] const bool in_free_space = (fs_eff > 0.f);
+                                if constexpr (kHasRayDepth && kExtraDepth) {
+                                    if ((warp_flags & kFlagSurfSolid) && !in_free_space) {
+                                        const float2 ss = s_surf_solid[p];
+                                        const float ss_pull =
+                                            solid_surface_opacity_pull(depth, ss.x, ss.y, opac);
+                                        if (ss_pull > 0.f) {
+                                            v_opacity -= vis * ss_pull;
+                                        }
+                                    }
+                                }
                                 float v_depth = 0.f;
                                 float v_alpha_med = 0.f;
                                 float color_dot = 0.f;

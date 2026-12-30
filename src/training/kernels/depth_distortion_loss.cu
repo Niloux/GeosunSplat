@@ -242,6 +242,20 @@ namespace geosun::splat::training::kernels {
                                 write_outputs();
                                 return;
                             }
+                            if (dx == 0 && dy == 0) {
+                                float e_cmp = e;
+                                if constexpr (HasRayGrid) {
+                                    const float rl = ray_grid.ray_length(x, y);
+                                    if (rl > 0.0f) {
+                                        e_cmp *= rl;
+                                    }
+                                }
+                                const float back_tol = fmaxf(0.25f, 0.15f * d_las);
+                                if (e_cmp > d_las + back_tol) {
+                                    write_outputs();
+                                    return;
+                                }
+                            }
                         }
                     }
                 }

@@ -1633,6 +1633,9 @@ namespace geosun::splat::training {
                                 buf.set_stream(stream);
                             };
 
+                            // Frames with valid scene.dat v3 residual_ev are already marked initialized
+                            // at step 0; frames without a valid prior (NaN, legacy v2 scene.dat, or raw
+                            // COLMAP) use Visit-1 ratio-of-sums cold-start so they never hit an Adam cap.
                             const bool need_ppisp_cold_init =
                                 ppisp_on && !ppisp_frozen_ && !appearance_settlement_active_ &&
                                 ppisp_->is_known_frame(cam->uid()) &&
@@ -1969,6 +1972,8 @@ namespace geosun::splat::training {
                         geosun::splat::core::Tensor tile_grad_median_depth;
                         geosun::splat::core::Tensor tile_free_space_limit;
                         geosun::splat::core::Tensor tile_free_space_weight;
+                        geosun::splat::core::Tensor tile_solid_surface_depth;
+                        geosun::splat::core::Tensor tile_solid_surface_weight;
                         geosun::splat::core::Tensor tile_grad_normal;
                         geosun::splat::core::Tensor tile_normal_prior;
                         geosun::splat::core::Tensor adapted_target_depth;
@@ -2827,6 +2832,93 @@ namespace geosun::splat::training {
                                 tile_free_space_limit = free_space_limit_;
                                 tile_free_space_weight = free_space_weight_;
                             }
+
+                            if (iter >= default_free_space_start &&
+                                fs_target_ptr != nullptr && output.depth.is_valid() && output.alpha.is_valid()) {
+                                constexpr float kSolidSurfaceGuardWeight = 0.35f;
+                                auto ss_depth_2d = output.depth.squeeze(0).contiguous();
+                                auto ss_alpha_2d = output.alpha.squeeze(0).contiguous();
+                                ss_depth_2d.sync_to_stream(map_stream);
+                                ss_alpha_2d.sync_to_stream(map_stream);
+                                geosun::splat::core::Tensor ss_med_2d;
+                                const float* ss_med_ptr = nullptr;
+                                if (output.median_depth.is_valid() && output.median_depth.numel() > 0) {
+                                    ss_med_2d = output.median_depth.squeeze(0).contiguous();
+                                    if (ss_med_2d.shape() == map_shape) {
+                                        ss_med_2d.sync_to_stream(map_stream);
+                                        ss_med_ptr = ss_med_2d.ptr<float>();
+                                    }
+                                }
+                                geosun::splat::core::Tensor ss_mask_contig;
+                                const uint8_t* ss_mask_u8 = nullptr;
+                                const float* ss_mask_f32 = nullptr;
+                                const bool ss_seg_ign =
+                                    use_mask &&
+                                    step_params.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore;
+                                const bool ss_ign_only =
+                                    use_mask &&
+                                    step_params.mask_mode == geosun::splat::core::param::MaskMode::Ignore;
+                                if ((ss_seg_ign || ss_ign_only) && mask_tile.is_valid() && mask_tile.numel() > 0) {
+                                    geosun::splat::core::Tensor m2d =
+                                        (mask_tile.ndim() == 3 && mask_tile.shape()[0] == 1)
+                                            ? mask_tile.squeeze(0)
+                                            : mask_tile;
+                                    if (m2d.ndim() == 2 && m2d.shape() == map_shape &&
+                                        m2d.device() == geosun::splat::core::Device::CUDA) {
+                                        ss_mask_contig = m2d.is_contiguous() ? m2d : m2d.contiguous();
+                                        ss_mask_contig.sync_to_stream(map_stream);
+                                        if (ss_mask_contig.dtype() == geosun::splat::core::DataType::UInt8 ||
+                                            ss_mask_contig.dtype() == geosun::splat::core::DataType::Bool) {
+                                            ss_mask_u8 = ss_mask_contig.ptr<uint8_t>();
+                                        } else if (ss_mask_contig.dtype() ==
+                                                   geosun::splat::core::DataType::Float32) {
+                                            ss_mask_f32 = ss_mask_contig.ptr<float>();
+                                        }
+                                    }
+                                }
+                                if (ss_depth_2d.shape() == map_shape && ss_alpha_2d.shape() == map_shape) {
+                                    if (!solid_surface_depth_.is_valid() || solid_surface_depth_.shape() != map_shape) {
+                                        solid_surface_depth_ = geosun::splat::core::Tensor::empty(
+                                            map_shape, geosun::splat::core::Device::CUDA);
+                                    }
+                                    solid_surface_depth_.set_stream(map_stream);
+                                    if (!solid_surface_weight_.is_valid() || solid_surface_weight_.shape() != map_shape) {
+                                        solid_surface_weight_ = geosun::splat::core::Tensor::empty(
+                                            map_shape, geosun::splat::core::Device::CUDA);
+                                    }
+                                    solid_surface_weight_.set_stream(map_stream);
+                                    geosun::splat::core::pin_operands(
+                                        {&fs_target_depth, &ss_depth_2d, &ss_alpha_2d,
+                                         &solid_surface_depth_, &solid_surface_weight_});
+                                    if (ss_med_ptr != nullptr) {
+                                        geosun::splat::core::pin_operands({&ss_med_2d});
+                                    }
+                                    if (ss_mask_contig.is_valid()) {
+                                        geosun::splat::core::pin_operands({&ss_mask_contig});
+                                    }
+                                    geosun::splat::training::kernels::launch_build_solid_surface_guard_map(
+                                        fs_target_ptr,
+                                        ss_depth_2d.ptr<float>(),
+                                        ss_alpha_2d.ptr<float>(),
+                                        ss_med_ptr,
+                                        map_w,
+                                        map_h,
+                                        fs_scale,
+                                        fs_shift,
+                                        kSolidSurfaceGuardWeight,
+                                        solid_surface_depth_.ptr<float>(),
+                                        solid_surface_weight_.ptr<float>(),
+                                        map_stream,
+                                        map_pixel_weight,
+                                        active_depth_ray_grid ? &*active_depth_ray_grid : nullptr,
+                                        ss_mask_u8,
+                                        ss_mask_f32,
+                                        ss_seg_ign,
+                                        ss_ign_only);
+                                    tile_solid_surface_depth = solid_surface_depth_;
+                                    tile_solid_surface_weight = solid_surface_weight_;
+                                }
+                            }
                         }
 
                         if (run_gut_gaussian_backward && gsplat_ctx && normal_supervision_started &&
@@ -3435,6 +3527,12 @@ namespace geosun::splat::training {
                                         raw_loss_input = {};
                                     }
                                 }
+                                const int ppisp_full_px =
+                                    (ctx.gt_image.is_valid() && ctx.gt_image.ndim() == 3)
+                                        ? static_cast<int>(ctx.gt_image.shape()[1] * ctx.gt_image.shape()[2])
+                                        : 0;
+                                const geosun::splat::core::Tensor& ppisp_fg_alpha =
+                                    bg_separate ? alpha_2d_contig : output.alpha;
                                 if (ppisp_on) {
                                     nvtxRangePush("ppisp_backward");
                                     if (ppisp_frozen_) {
@@ -3449,12 +3547,19 @@ namespace geosun::splat::training {
                                     } else {
                                         ppisp_->backward_dual_in_place(
                                             scene_lit, raster_grad, raw_grad, cam->camera_id(), cam->uid(), true, false,
-                                            /*accum_vignetting=*/false, /*mask_aux_lt_one=*/fuse_mask_raw_in_ppisp);
+                                            /*accum_vignetting=*/false, /*mask_aux_lt_one=*/fuse_mask_raw_in_ppisp,
+                                            ppisp_fg_alpha, ppisp_full_px);
                                     }
                                     nvtxRangePop();
                                 }
                             }
                             if (ppisp_on && !use_raw_grad) {
+                                const int ppisp_full_px =
+                                    (ctx.gt_image.is_valid() && ctx.gt_image.ndim() == 3)
+                                        ? static_cast<int>(ctx.gt_image.shape()[1] * ctx.gt_image.shape()[2])
+                                        : 0;
+                                const geosun::splat::core::Tensor& ppisp_fg_alpha =
+                                    bg_separate ? alpha_2d_contig : output.alpha;
                                 nvtxRangePush("ppisp_backward");
                                 if (ppisp_frozen_) {
                                     ppisp_->backward_rgb_only_in_place(
@@ -3462,7 +3567,7 @@ namespace geosun::splat::training {
                                 } else {
                                     ppisp_->backward_in_place(
                                         scene_lit, raster_grad, cam->camera_id(), cam->uid(), true,
-                                        /*accum_vignetting=*/false);
+                                        /*accum_vignetting=*/false, ppisp_fg_alpha, ppisp_full_px);
                                 }
                                 nvtxRangePop();
                             } else if (!ppisp_on && (any_spatial_grid || glare_active)) {
@@ -3738,11 +3843,16 @@ namespace geosun::splat::training {
                             raw_loss_input = {};
                         } else {
                             if (ppisp_on) {
+                                const int ppisp_full_px =
+                                    (ctx.gt_image.is_valid() && ctx.gt_image.ndim() == 3)
+                                        ? static_cast<int>(ctx.gt_image.shape()[1] * ctx.gt_image.shape()[2])
+                                        : 0;
                                 nvtxRangePush("ppisp_backward");
                                 if (ppisp_frozen_) {
                                     ppisp_->backward_rgb_only_in_place(ppisp_input, raster_grad, cam->camera_id(), cam->uid());
                                 } else {
-                                    ppisp_->backward_in_place(ppisp_input, raster_grad, cam->camera_id(), cam->uid());
+                                    ppisp_->backward_in_place(ppisp_input, raster_grad, cam->camera_id(), cam->uid(),
+                                                              true, true, output.alpha, ppisp_full_px);
                                 }
                                 ppisp_input = {};
                                 nvtxRangePop();
@@ -4061,7 +4171,9 @@ namespace geosun::splat::training {
                                     ((tile_grad_depth_value_only.is_valid() && tile_grad_depth_value_only.numel() > 0) ||
                                      (gsplat_ctx->median_ids_ptr != nullptr && tile_grad_median_depth.is_valid() && tile_grad_median_depth.numel() > 0) ||
                                      (tile_free_space_limit.is_valid() && tile_free_space_limit.numel() > 0 &&
-                                      tile_free_space_weight.is_valid() && tile_free_space_weight.numel() > 0));
+                                      tile_free_space_weight.is_valid() && tile_free_space_weight.numel() > 0) ||
+                                     (tile_solid_surface_depth.is_valid() && tile_solid_surface_depth.numel() > 0 &&
+                                      tile_solid_surface_weight.is_valid() && tile_solid_surface_weight.numel() > 0));
                                 const bool has_pixel_error_map =
                                     use_pixel_error_densification && tile_error_map.is_valid() && tile_error_map.numel() > 0;
                                 const size_t active_n_for_bwd =
@@ -4141,7 +4253,9 @@ namespace geosun::splat::training {
                                                           mrnf_fused_prepared ? &mrnf_fused : nullptr,
                                                           &mrnf_fused_applied,
                                                           tile_normal_prior,
-                                                          couple_normal_alpha);
+                                                          couple_normal_alpha,
+                                                          tile_solid_surface_depth,
+                                                          tile_solid_surface_weight);
                                 if (mrnf_fused_applied) {
                                     strategy_->mark_fused_post_backward_applied(iter, gsplat_ctx->stream);
                                 }
