@@ -3762,7 +3762,7 @@ namespace {
             p_scram[i] = (i * 397u + 71u) & (kN - 1u); // bijection mod 1024 (odd multiplier)
         }
 
-        // Both odd-pass (gid_bits=13 -> 45 bits -> 6 passes, even) and 20-bit (52 bits -> 7 passes, odd)
+        // Both even-pass (gid_bits=13 -> 45 bits -> 6 passes) and odd-pass (gid_bits=20 -> 52 bits -> 7 passes)
         for (const uint32_t gbits : {13u, 20u, 32u}) {
             (void)kMaxGidBound;
             const auto g_ident = run_perm(p_ident, gbits);
@@ -3770,7 +3770,88 @@ namespace {
             const auto g_scram = run_perm(p_scram, gbits);
             ASSERT_EQ(g_ident, g_rev) << "gid_bits=" << gbits;
             ASSERT_EQ(g_ident, g_scram) << "gid_bits=" << gbits;
+
+            // Verify actual sorted order: valid positive finite depths first, monotonic non-decreasing
+            // depth, and strictly ascending canonical gid on exact depth ties.
+            auto is_valid_src = [&](const int32_t gid) -> std::pair<bool, float> {
+                const uint32_t src = static_cast<uint32_t>((gid - 3) / 7);
+                const bool culled = canon_radii[src * 2u] <= 0 || canon_radii[src * 2u + 1u] <= 0;
+                const float d = canon_depths[src];
+                return {!culled && std::isfinite(d) && d > 0.0f, d};
+            };
+            bool seen_invalid = false;
+            for (uint32_t k = 0; k < kN; ++k) {
+                const auto [valid_k, d_k] = is_valid_src(g_ident[k]);
+                if (!valid_k) {
+                    seen_invalid = true;
+                } else {
+                    ASSERT_FALSE(seen_invalid) << "Valid splat appeared after invalid/culled at k=" << k;
+                }
+                if (k > 0) {
+                    const auto [valid_prev, d_prev] = is_valid_src(g_ident[k - 1]);
+                    if (valid_prev && valid_k) {
+                        ASSERT_LE(d_prev, d_k) << "Depth out of order at k=" << k;
+                        if (d_prev == d_k) {
+                            ASSERT_LT(g_ident[k - 1], g_ident[k]) << "Tie-break gid not ascending at k=" << k;
+                        }
+                    } else if (!valid_prev && !valid_k) {
+                        ASSERT_LT(g_ident[k - 1], g_ident[k]) << "Invalid/culled tie-break gid not ascending at k=" << k;
+                    }
+                }
+            }
         }
+    }
+
+    TEST(Phase2PerfTest, MemoryPoolFenceDeduplicatesEventsAndSlabInvalidatesStaleTail) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+
+        cudaStream_t worker_stream = nullptr;
+        ASSERT_EQ(cudaStreamCreateWithFlags(&worker_stream, cudaStreamNonBlocking), cudaSuccess);
+        cudaStream_t thief_stream = nullptr;
+        ASSERT_EQ(cudaStreamCreateWithFlags(&thief_stream, cudaStreamNonBlocking), cudaSuccess);
+
+        // 1) Repeated cross-stream CUDAStreamGuard cycles on a long-lived tensor must deduplicate
+        //    extra_fences per stream and stay bounded in CudaEventPool creations (no event leak!).
+        Tensor persistent = Tensor::zeros({64}, Device::CUDA, DataType::Float32);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const uint64_t created_before = CudaEventPool::instance().stats().created.load(std::memory_order_relaxed);
+        for (int iter = 0; iter < 600; ++iter) {
+            CUDAStreamGuard guard(worker_stream);
+            CudaMemoryPool::instance().record_stream(persistent.data_ptr(), worker_stream);
+        }
+        const uint64_t created_after = CudaEventPool::instance().stats().created.load(std::memory_order_relaxed);
+        EXPECT_LT(created_after - created_before, 64u)
+            << "Repeated cross-stream CUDAStreamGuard exits must not leak unbounded cudaEvent_t handles";
+
+        // 2) GPUSlabAllocator push from non-current stream must invalidate stale tail_events[stream]
+        //    so a cross-stream steal properly orders against the newly pushed block.
+        {
+            Tensor a;
+            Tensor b;
+            {
+                CUDAStreamGuard guard(worker_stream);
+                a = Tensor::full({1024}, 1.0f, Device::CUDA, DataType::Float32);
+                b = Tensor::full({1024}, 2.0f, Device::CUDA, DataType::Float32);
+                a = {}; // Freed on worker_stream while current stream == worker_stream (records tail event).
+            }
+            // Now current stream == nullptr != worker_stream; free b (homed on worker_stream) and
+            // immediately allocate & overwrite on thief_stream.
+            b = {};
+            {
+                CUDAStreamGuard guard(thief_stream);
+                Tensor c = Tensor::full({1024}, 3.0f, Device::CUDA, DataType::Float32);
+                EXPECT_EQ(cudaStreamSynchronize(thief_stream), cudaSuccess);
+                EXPECT_FLOAT_EQ(c.cpu().to_vector()[0], 3.0f);
+            }
+        }
+
+        CudaMemoryPool::instance().release_stream(worker_stream);
+        CudaMemoryPool::instance().release_stream(thief_stream);
+        EXPECT_EQ(cudaStreamDestroy(worker_stream), cudaSuccess);
+        EXPECT_EQ(cudaStreamDestroy(thief_stream), cudaSuccess);
     }
 
     TEST(Phase2PerfTest, TaskB1LossFusionParity) {

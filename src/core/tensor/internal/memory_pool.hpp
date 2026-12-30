@@ -111,7 +111,10 @@ namespace geosun::splat::core {
                 for (auto& [ptr, info] : allocation_map_) {
                     (void)ptr;
                     info.extra_fences.clear();
+                    info.extra_streams.clear();
                 }
+                extra_stream_ptrs_.clear();
+                non_null_extra_stream_entries_.store(0, std::memory_order_release);
             }
             SizeBucketedPool::instance().shutdown();
             GPUSlabAllocator::instance().shutdown();
@@ -323,13 +326,7 @@ namespace geosun::splat::core {
                     AllocationInfo& info = it->second;
                     if (stream == info.home_stream)
                         return;
-                    if (std::find(info.extra_streams.begin(), info.extra_streams.end(), stream) ==
-                        info.extra_streams.end()) {
-                        info.extra_streams.push_back(stream);
-                        if (stream != nullptr) {
-                            non_null_extra_stream_entries_.fetch_add(1, std::memory_order_release);
-                        }
-                    }
+                    add_extra_stream_locked(ptr, info, stream);
                     return;
                 }
             }
@@ -368,14 +365,15 @@ namespace geosun::splat::core {
                 std::lock_guard<std::mutex> lock(map_mutex_);
                 for (auto& entry : allocation_map_) {
                     auto& info = entry.second;
-                    const size_t erased = std::erase(info.extra_streams, stream);
-                    if (erased > 0 && stream != nullptr) {
-                        non_null_extra_stream_entries_.fetch_sub(erased, std::memory_order_release);
-                    }
+                    remove_extra_stream_locked(entry.first, info, stream);
+                    std::erase_if(info.extra_fences, [&](const StreamFenceRef& ref) {
+                        return ref.stream == stream;
+                    });
                     if (info.home_stream == stream) {
                         info.home_stream = nullptr;
                     }
                 }
+                extra_stream_ptrs_.erase(stream);
             }
             GPUSlabAllocator::instance().merge_stream_into_virgin(stream);
             SizeBucketedPool::instance().retag_stream(stream, nullptr);
@@ -397,39 +395,68 @@ namespace geosun::splat::core {
                 return;
             }
             cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-            if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess ||
-                capture != cudaStreamCaptureStatusNone) {
+            const cudaError_t cap_st = cudaStreamIsCapturing(stream, &capture);
+            if (cap_st != cudaSuccess) {
                 (void)cudaGetLastError();
+                return;
+            }
+            if (capture != cudaStreamCaptureStatusNone) {
                 return;
             }
 
             std::lock_guard<std::mutex> lock(map_mutex_);
-            if (non_null_extra_stream_entries_.load(std::memory_order_relaxed) == 0) {
+            auto sit = extra_stream_ptrs_.find(stream);
+            if (sit == extra_stream_ptrs_.end() || sit->second.empty()) {
                 return;
             }
             std::shared_ptr<SharedStreamFence> fence;
-            for (auto& [ptr, info] : allocation_map_) {
-                (void)ptr;
-                auto it = std::find(info.extra_streams.begin(), info.extra_streams.end(), stream);
-                if (it == info.extra_streams.end()) {
+            for (void* ptr : sit->second) {
+                auto ait = allocation_map_.find(ptr);
+                if (ait == allocation_map_.end()) {
                     continue;
                 }
+                AllocationInfo& info = ait->second;
+                const size_t erased = std::erase(info.extra_streams, stream);
+                if (erased == 0) {
+                    continue;
+                }
+                non_null_extra_stream_entries_.fetch_sub(erased, std::memory_order_release);
                 if (!fence) {
                     cudaEvent_t ev = CudaEventPool::instance().acquire();
                     if (!ev) {
+                        // Restore index entry if we could not record a fence.
+                        info.extra_streams.push_back(stream);
+                        non_null_extra_stream_entries_.fetch_add(1, std::memory_order_release);
                         return;
                     }
                     if (cudaEventRecord(ev, stream) != cudaSuccess) {
                         (void)cudaGetLastError();
                         CudaEventPool::instance().release(ev);
+                        info.extra_streams.push_back(stream);
+                        non_null_extra_stream_entries_.fetch_add(1, std::memory_order_release);
                         return;
                     }
                     fence = std::make_shared<SharedStreamFence>(ev);
                 }
-                const size_t erased = std::erase(info.extra_streams, stream);
-                non_null_extra_stream_entries_.fetch_sub(erased, std::memory_order_release);
-                info.extra_fences.push_back(fence);
+                // Replace any previous fence for `stream` and prune already-completed fences
+                // so long-lived tensors never accumulate unbounded driver cudaEvent_t handles.
+                std::erase_if(info.extra_fences, [&](const StreamFenceRef& ref) {
+                    if (ref.stream == stream || !ref.fence || !ref.fence->event) {
+                        return true;
+                    }
+                    const cudaError_t q = cudaEventQuery(ref.fence->event);
+                    if (q == cudaSuccess) {
+                        return true;
+                    }
+                    if (q != cudaErrorNotReady) {
+                        (void)cudaGetLastError();
+                        return true;
+                    }
+                    return false;
+                });
+                info.extra_fences.push_back(StreamFenceRef{stream, fence});
             }
+            extra_stream_ptrs_.erase(sit);
         }
 
         // Moves `ptr`'s home to `stream` (declarative re-homing for tensors whose
@@ -448,17 +475,8 @@ namespace geosun::splat::core {
                     AllocationInfo& info = it->second;
                     if (stream == info.home_stream)
                         return;
-                    if (std::find(info.extra_streams.begin(), info.extra_streams.end(), info.home_stream) ==
-                        info.extra_streams.end()) {
-                        info.extra_streams.push_back(info.home_stream);
-                        if (info.home_stream != nullptr) {
-                            non_null_extra_stream_entries_.fetch_add(1, std::memory_order_release);
-                        }
-                    }
-                    const size_t erased = std::erase(info.extra_streams, stream);
-                    if (erased > 0 && stream != nullptr) {
-                        non_null_extra_stream_entries_.fetch_sub(erased, std::memory_order_release);
-                    }
+                    add_extra_stream_locked(ptr, info, info.home_stream);
+                    remove_extra_stream_locked(ptr, info, stream);
                     info.home_stream = stream;
                     return;
                 }
@@ -698,13 +716,61 @@ namespace geosun::splat::core {
             SharedStreamFence& operator=(const SharedStreamFence&) = delete;
         };
 
+        struct StreamFenceRef {
+            cudaStream_t stream = nullptr;
+            std::shared_ptr<SharedStreamFence> fence;
+        };
+
         struct AllocationInfo {
             size_t size = 0;
             AllocMethod method = AllocMethod::Direct;
             cudaStream_t home_stream = nullptr;
             std::vector<cudaStream_t> extra_streams;
-            std::vector<std::shared_ptr<SharedStreamFence>> extra_fences;
+            std::vector<StreamFenceRef> extra_fences;
         };
+
+        void add_extra_stream_locked(void* ptr, AllocationInfo& info, cudaStream_t stream) {
+            if (std::find(info.extra_streams.begin(), info.extra_streams.end(), stream) !=
+                info.extra_streams.end()) {
+                return;
+            }
+            info.extra_streams.push_back(stream);
+            if (stream != nullptr) {
+                extra_stream_ptrs_[stream].insert(ptr);
+                non_null_extra_stream_entries_.fetch_add(1, std::memory_order_release);
+            }
+        }
+
+        void remove_extra_stream_locked(void* ptr, AllocationInfo& info, cudaStream_t stream) {
+            const size_t erased = std::erase(info.extra_streams, stream);
+            if (erased > 0 && stream != nullptr) {
+                if (auto sit = extra_stream_ptrs_.find(stream); sit != extra_stream_ptrs_.end()) {
+                    sit->second.erase(ptr);
+                    if (sit->second.empty()) {
+                        extra_stream_ptrs_.erase(sit);
+                    }
+                }
+                non_null_extra_stream_entries_.fetch_sub(erased, std::memory_order_release);
+            }
+        }
+
+        void detach_all_extra_streams_locked(void* ptr, const AllocationInfo& info) {
+            size_t non_null_count = 0;
+            for (cudaStream_t s : info.extra_streams) {
+                if (s != nullptr) {
+                    ++non_null_count;
+                    if (auto sit = extra_stream_ptrs_.find(s); sit != extra_stream_ptrs_.end()) {
+                        sit->second.erase(ptr);
+                        if (sit->second.empty()) {
+                            extra_stream_ptrs_.erase(sit);
+                        }
+                    }
+                }
+            }
+            if (non_null_count > 0) {
+                non_null_extra_stream_entries_.fetch_sub(non_null_count, std::memory_order_release);
+            }
+        }
 
         CudaMemoryPool() {
             configure();
@@ -742,15 +808,7 @@ namespace geosun::splat::core {
         void track_allocation(void* ptr, size_t size, AllocMethod method, cudaStream_t stream = nullptr) {
             std::lock_guard<std::mutex> lock(map_mutex_);
             if (auto old_it = allocation_map_.find(ptr); old_it != allocation_map_.end()) {
-                size_t old_non_null = 0;
-                for (cudaStream_t s : old_it->second.extra_streams) {
-                    if (s != nullptr) {
-                        ++old_non_null;
-                    }
-                }
-                if (old_non_null > 0) {
-                    non_null_extra_stream_entries_.fetch_sub(old_non_null, std::memory_order_release);
-                }
+                detach_all_extra_streams_locked(ptr, old_it->second);
             }
             allocation_map_[ptr] = {size, method, stream, {}, {}};
         }
@@ -760,15 +818,7 @@ namespace geosun::splat::core {
             auto it = allocation_map_.find(ptr);
             if (it == allocation_map_.end())
                 return false;
-            size_t non_null_count = 0;
-            for (cudaStream_t s : it->second.extra_streams) {
-                if (s != nullptr) {
-                    ++non_null_count;
-                }
-            }
-            if (non_null_count > 0) {
-                non_null_extra_stream_entries_.fetch_sub(non_null_count, std::memory_order_release);
-            }
+            detach_all_extra_streams_locked(ptr, it->second);
             info = std::move(it->second);
             allocation_map_.erase(it);
             return true;
@@ -784,12 +834,12 @@ namespace geosun::splat::core {
                 // re-home the free to the legacy default stream so WaitEvent/Slab/cudaFreeAsync stay valid.
                 home_stream = nullptr;
             }
-            for (const auto& fence : info.extra_fences) {
-                if (!fence || !fence->event)
+            for (const auto& ref : info.extra_fences) {
+                if (!ref.fence || !ref.fence->event)
                     continue;
-                const cudaError_t q = cudaEventQuery(fence->event);
+                const cudaError_t q = cudaEventQuery(ref.fence->event);
                 if (q == cudaErrorNotReady) {
-                    if (cudaStreamWaitEvent(home_stream, fence->event, 0) != cudaSuccess) {
+                    if (cudaStreamWaitEvent(home_stream, ref.fence->event, 0) != cudaSuccess) {
                         (void)cudaGetLastError();
                     }
                 } else if (q != cudaSuccess) {
@@ -928,6 +978,7 @@ namespace geosun::splat::core {
 #endif
 
         std::unordered_map<void*, AllocationInfo> allocation_map_;
+        std::unordered_map<cudaStream_t, std::unordered_set<void*>> extra_stream_ptrs_;
         mutable std::mutex map_mutex_;
         std::shared_mutex stream_routing_mutex_;
         std::atomic<size_t> non_null_extra_stream_entries_{0};

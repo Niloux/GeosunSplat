@@ -125,13 +125,17 @@ namespace geosun::splat::core {
         // free blocks bound to `stream`, allowing later cross-stream steals to
         // wait via cudaEvent_t even if the caller destroys `stream` directly.
         void record_stream_tail(cudaStream_t stream) noexcept {
-            if (!stream || is_stream_retired(stream) || !enabled_.load(std::memory_order_acquire)) {
+            if (!stream || !enabled_.load(std::memory_order_acquire) ||
+                !is_cuda_stream_handle_valid(stream)) {
                 return;
             }
             cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-            if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess ||
-                capture != cudaStreamCaptureStatusNone) {
+            const cudaError_t cap_st = cudaStreamIsCapturing(stream, &capture);
+            if (cap_st != cudaSuccess) {
                 (void)cudaGetLastError();
+                return;
+            }
+            if (capture != cudaStreamCaptureStatusNone) {
                 return;
             }
             for (auto& lists : free_lists_) {
@@ -140,7 +144,7 @@ namespace geosun::splat::core {
                 if (it == lists.per_stream.end() || it->second.empty()) {
                     continue;
                 }
-                record_tail_event_locked(lists, stream);
+                (void)record_tail_event_locked(lists, stream);
             }
         }
 
@@ -189,10 +193,11 @@ namespace geosun::splat::core {
                         lists.virgin.insert(lists.virgin.end(), entry.blocks.begin(), entry.blocks.end());
                     } else {
                         auto& destination = lists.per_stream[stream];
+                        const bool had_newer_blocks = !destination.empty();
                         destination.insert(destination.end(), entry.blocks.begin(), entry.blocks.end());
                         if (entry.tail_event) {
                             auto& cur_ev = lists.tail_events[stream];
-                            if (cur_ev == nullptr) {
+                            if (!had_newer_blocks && cur_ev == nullptr) {
                                 cur_ev = entry.tail_event;
                             } else {
                                 CudaEventPool::instance().release(entry.tail_event);
@@ -496,18 +501,29 @@ namespace geosun::splat::core {
             stats_.total_slab_memory = 0;
         }
 
-        static void record_tail_event_locked(FreeLists& lists, cudaStream_t stream) noexcept {
+        static void invalidate_tail_event_locked(FreeLists& lists, cudaStream_t stream) noexcept {
+            if (auto ev_it = lists.tail_events.find(stream); ev_it != lists.tail_events.end()) {
+                CudaEventPool::instance().release(ev_it->second);
+                lists.tail_events.erase(ev_it);
+            }
+        }
+
+        static bool record_tail_event_locked(FreeLists& lists, cudaStream_t stream) noexcept {
             auto& ev = lists.tail_events[stream];
             if (ev == nullptr) {
                 ev = CudaEventPool::instance().acquire();
             }
-            if (ev != nullptr) {
-                if (cudaEventRecord(ev, stream) != cudaSuccess) {
-                    (void)cudaGetLastError();
-                    CudaEventPool::instance().release(ev);
-                    ev = nullptr;
-                }
+            if (ev == nullptr) {
+                lists.tail_events.erase(stream);
+                return false;
             }
+            if (cudaEventRecord(ev, stream) != cudaSuccess) {
+                (void)cudaGetLastError();
+                CudaEventPool::instance().release(ev);
+                lists.tail_events.erase(stream);
+                return false;
+            }
+            return true;
         }
 
         void* pop_block(size_t size_class, cudaStream_t stream) {
@@ -590,14 +606,23 @@ namespace geosun::splat::core {
             FreeLists& lists = free_lists_[size_class];
             std::lock_guard<std::mutex> lock(lists.mutex);
             lists.per_stream[stream].push_back(ptr);
+            bool recorded_fresh = false;
             if (stream != nullptr && !is_stream_retired(stream) && getCurrentCUDAStream() == stream) {
                 cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-                if (cudaStreamIsCapturing(stream, &capture) == cudaSuccess &&
-                    capture == cudaStreamCaptureStatusNone) {
-                    record_tail_event_locked(lists, stream);
+                const cudaError_t cap_st = cudaStreamIsCapturing(stream, &capture);
+                if (cap_st == cudaSuccess) {
+                    if (capture == cudaStreamCaptureStatusNone) {
+                        recorded_fresh = record_tail_event_locked(lists, stream);
+                    }
                 } else {
                     (void)cudaGetLastError();
                 }
+            }
+            if (!recorded_fresh) {
+                // Never leave an older tail event covering a newly pushed block; cross-stream
+                // steals must fall back to bridgeStreams(victim_stream, stream) instead of
+                // seeing a stale completed event and causing a GPU use-after-free.
+                invalidate_tail_event_locked(lists, stream);
             }
             lists.count.fetch_add(1, std::memory_order_release);
         }

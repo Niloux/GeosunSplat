@@ -134,8 +134,11 @@ namespace geosun::splat::core {
         }
         cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
         const cudaError_t st = probe_stream_capture_status(stream, &capture);
-        if (st != cudaSuccess) {
-            (void)cudaGetLastError();
+        if (st == cudaSuccess) {
+            return true;
+        }
+        (void)cudaGetLastError();
+        if (st == cudaErrorInvalidResourceHandle || st == cudaErrorContextIsDestroyed) {
             return false;
         }
         return true;
@@ -146,12 +149,10 @@ namespace geosun::splat::core {
             return;
         }
         if (to != nullptr && !is_cuda_stream_handle_valid(to)) {
-            // Destination stream was already retired or destroyed by raw cudaStreamDestroy;
-            // fall back to ordering against the legacy default stream instead of faulting in nvcuda64.dll.
-            to = nullptr;
-            if (from == to) {
-                return;
-            }
+            // Destination stream is retired or already destroyed; never redirect a non-blocking
+            // destination onto the legacy default stream.
+            warn_bridge_skipped_once(from, to, "destination stream retired or invalid");
+            return;
         }
         if (from != nullptr) {
             if (is_stream_retired(from)) {

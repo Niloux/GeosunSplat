@@ -224,7 +224,7 @@ namespace gsplat_lfs {
         uint32_t depth_u24_min_bits = 0u;
         uint32_t depth_u24_max_bits = 0u;
         uint32_t depth_u24_shift = 0u;
-        const bool use_deterministic_gid_depth = (sort && !packed && compact_gids != nullptr);
+        const bool use_deterministic_gid_depth = (sort && !packed && C == 1u && compact_gids != nullptr);
         const uint32_t gid_bits =
             !use_deterministic_gid_depth
                 ? 0u

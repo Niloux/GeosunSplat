@@ -327,12 +327,13 @@ namespace geosun::splat::core {
                 const bool large_probationary_buffer =
                     bucket_size > budget / 2 && bucket.hits == 0 && bucket.misses < 2;
                 if (large_probationary_buffer) {
-                    const cudaError_t free_status = cudaFreeAsync(ptr, stream);
+                    const cudaStream_t safe_stream = sanitize_free_stream(stream);
+                    const cudaError_t free_status = cudaFreeAsync(ptr, safe_stream);
                     if (free_status != cudaSuccess) {
                         ensure_cuda_success(
                             free_status, "cudaFreeAsync(size-bucket probationary block)",
                             ::geosun::splat::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", ptr, bucket_size,
-                                                                  static_cast<void*>(stream)),
+                                                                  static_cast<void*>(safe_stream)),
                             LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
                     }
                     return true;
@@ -345,16 +346,17 @@ namespace geosun::splat::core {
                     bucket.cached_bytes -= bucket_size;
                     bucket_bytes_cached_.fetch_sub(bucket_size, std::memory_order_relaxed);
                     stats_.bytes_cached.fetch_sub(bucket_size, std::memory_order_relaxed);
+                    const cudaStream_t safe_stream = sanitize_free_stream(old.stream);
                     LFS_CUDA_BREADCRUMB_STREAM_ARGS(
-                        "tensor.bucket.evict", old.stream,
+                        "tensor.bucket.evict", safe_stream,
                         reinterpret_cast<uintptr_t>(old.ptr), bucket_size,
-                        reinterpret_cast<uintptr_t>(old.stream));
-                    const cudaError_t free_status = cudaFreeAsync(old.ptr, old.stream);
+                        reinterpret_cast<uintptr_t>(safe_stream));
+                    const cudaError_t free_status = cudaFreeAsync(old.ptr, safe_stream);
                     if (free_status != cudaSuccess) {
                         ensure_cuda_success(
                             free_status, "cudaFreeAsync(size-bucket entry eviction)",
                             ::geosun::splat::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", old.ptr, bucket_size,
-                                                                  static_cast<void*>(old.stream)),
+                                                                  static_cast<void*>(safe_stream)),
                             LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
                     }
                 }
@@ -401,12 +403,13 @@ namespace geosun::splat::core {
                 return;
             if (!cache_free(ptr, bytes, stream)) {
                 retire_live_allocation(bytes);
-                const cudaError_t free_status = cudaFreeAsync(ptr, stream);
+                const cudaStream_t safe_stream = sanitize_free_stream(stream);
+                const cudaError_t free_status = cudaFreeAsync(ptr, safe_stream);
                 if (free_status != cudaSuccess) {
                     ensure_cuda_success(
                         free_status, "cudaFreeAsync(size-bucket uncached block)",
                         ::geosun::splat::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", ptr, bytes,
-                                                              static_cast<void*>(stream)),
+                                                              static_cast<void*>(safe_stream)),
                         LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
                 }
             }
@@ -453,17 +456,18 @@ namespace geosun::splat::core {
                     // Stream-ordered free: these were cudaMallocAsync'd and a block
                     // last used on a non-default stream may still have pending work,
                     // which a plain cudaFree would not be ordered against.
+                    const cudaStream_t safe_stream = sanitize_free_stream(block.stream);
                     LFS_CUDA_BREADCRUMB_STREAM_ARGS(
-                        "tensor.bucket.trim", block.stream,
+                        "tensor.bucket.trim", safe_stream,
                         reinterpret_cast<uintptr_t>(block.ptr), buckets_[i].bucket_size,
-                        reinterpret_cast<uintptr_t>(block.stream));
-                    const cudaError_t free_status = cudaFreeAsync(block.ptr, block.stream);
+                        reinterpret_cast<uintptr_t>(safe_stream));
+                    const cudaError_t free_status = cudaFreeAsync(block.ptr, safe_stream);
                     if (free_status != cudaSuccess) {
                         ensure_cuda_success(
                             free_status, "cudaFreeAsync(size-bucket cache trim)",
                             ::geosun::splat::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", block.ptr,
                                                                   buckets_[i].bucket_size,
-                                                                  static_cast<void*>(block.stream)),
+                                                                  static_cast<void*>(safe_stream)),
                             LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
                     }
                 }
@@ -514,7 +518,7 @@ namespace geosun::splat::core {
         // have since been synchronized, else after their last use.
         static void free_taken(const std::vector<TakenBlock>& taken, const bool synchronized) {
             for (const TakenBlock& block : taken) {
-                const cudaStream_t stream = synchronized ? nullptr : block.stream;
+                const cudaStream_t stream = synchronized ? nullptr : sanitize_free_stream(block.stream);
                 LFS_CUDA_BREADCRUMB_STREAM_ARGS(
                     "tensor.bucket.trim", stream, reinterpret_cast<uintptr_t>(block.ptr), 0,
                     reinterpret_cast<uintptr_t>(stream));
@@ -647,16 +651,17 @@ namespace geosun::splat::core {
                     stats_.bytes_cached.fetch_sub(victim_size, std::memory_order_relaxed);
                 }
 
+                const cudaStream_t safe_stream = sanitize_free_stream(victim.stream);
                 LFS_CUDA_BREADCRUMB_STREAM_ARGS(
-                    "tensor.bucket.budget_evict", victim.stream,
+                    "tensor.bucket.budget_evict", safe_stream,
                     reinterpret_cast<uintptr_t>(victim.ptr), victim_size,
-                    reinterpret_cast<uintptr_t>(victim.stream));
-                const cudaError_t free_status = cudaFreeAsync(victim.ptr, victim.stream);
+                    reinterpret_cast<uintptr_t>(safe_stream));
+                const cudaError_t free_status = cudaFreeAsync(victim.ptr, safe_stream);
                 if (free_status != cudaSuccess) {
                     ensure_cuda_success(
                         free_status, "cudaFreeAsync(size-bucket budget eviction)",
                         ::geosun::splat::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", victim.ptr, victim_size,
-                                                              static_cast<void*>(victim.stream)),
+                                                              static_cast<void*>(safe_stream)),
                         LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
                 }
             }
@@ -667,13 +672,21 @@ namespace geosun::splat::core {
             cudaStream_t stream = nullptr;
         };
 
+        static cudaStream_t sanitize_free_stream(cudaStream_t stream) noexcept {
+            if (stream != nullptr && !is_cuda_stream_handle_valid(stream)) {
+                return nullptr;
+            }
+            return stream;
+        }
+
         static void free_exact_async(void* ptr, const size_t bytes, cudaStream_t stream, const char* context) {
-            const cudaError_t free_status = cudaFreeAsync(ptr, stream);
+            const cudaStream_t safe_stream = sanitize_free_stream(stream);
+            const cudaError_t free_status = cudaFreeAsync(ptr, safe_stream);
             if (free_status != cudaSuccess) {
                 ensure_cuda_success(
                     free_status, context,
                     ::geosun::splat::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", ptr, bytes,
-                                                          static_cast<void*>(stream)),
+                                                          static_cast<void*>(safe_stream)),
                     LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
             }
         }
