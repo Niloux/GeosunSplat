@@ -185,10 +185,12 @@ namespace geosun::splat::training {
         }
         __device__ __forceinline__ int mask_band(const Maps& maps, int i) {
             if (!maps.mask)
-                return 2;
+                return 3;
             const float v = maps.mask_float
                                 ? static_cast<const float*>(maps.mask)[i]
                                 : static_cast<float>(static_cast<const uint8_t*>(maps.mask)[i]) * (1.f / 255.f);
+            if (v > kernels::kMaskInBoxKeepMin)
+                return 3;
             if (v > kernels::kMaskKeepMin)
                 return 2;
             if (v >= kernels::kMaskSegmentMin)
@@ -469,14 +471,16 @@ namespace geosun::splat::training {
             Source s{};
             const bool valid = source(p, t, s);
             int q = 0;
-            int target_band = 2;
+            int target_band = 3;
             if (mask) {
                 const int qy = line(t, static_cast<int>(floorf(p.y + .5f)));
                 const int qx = column(t, static_cast<int>(floorf(p.x + .5f)));
                 q = qy * t.width + qx;
                 if (mask_segment_and_ignore) {
                     const float v = mask[q];
-                    target_band = (v > kernels::kMaskKeepMin) ? 2 : ((v >= kernels::kMaskSegmentMin) ? 1 : 0);
+                    target_band = (v > kernels::kMaskInBoxKeepMin) ? 3
+                                  : ((v > kernels::kMaskKeepMin) ? 2
+                                     : ((v >= kernels::kMaskSegmentMin) ? 1 : 0));
                 } else {
                     target_band = (mask[q] > 0.f) ? 1 : 0;
                 }
@@ -486,7 +490,9 @@ namespace geosun::splat::training {
                     return true;
                 if (mask_segment_and_ignore) {
                     const float v = mask[i];
-                    const int b = (v > kernels::kMaskKeepMin) ? 2 : ((v >= kernels::kMaskSegmentMin) ? 1 : 0);
+                    const int b = (v > kernels::kMaskInBoxKeepMin) ? 3
+                                  : ((v > kernels::kMaskKeepMin) ? 2
+                                     : ((v >= kernels::kMaskSegmentMin) ? 1 : 0));
                     return b == target_band;
                 }
                 return (mask[i] > 0.f) == (target_band != 0);

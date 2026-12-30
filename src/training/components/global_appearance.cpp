@@ -1946,6 +1946,11 @@ namespace geosun::splat::training {
         if (has_bilat) flags |= kFlagHasBilateralGrid;
         if (has_cam_light) flags |= kFlagHasCameraLightGrid;
         if (has_glare) flags |= kFlagHasCameraVeilingGlare;
+        if (has_bilat && has_cam_light &&
+            bilateral_grid->get_config().linear_light != camera_light_grid->get_config().linear_light) {
+            return std::unexpected(
+                "GlobalAppearanceBundle::capture_and_save_atomic: mismatched linear_light mode between BilateralGrid and CameraLightGrid");
+        }
         if ((has_bilat && bilateral_grid->get_config().linear_light) ||
             (has_cam_light && camera_light_grid->get_config().linear_light)) {
             flags |= kFlagBilateralLinearLight;

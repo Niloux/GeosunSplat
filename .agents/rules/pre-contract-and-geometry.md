@@ -14,11 +14,12 @@ description: "当修改 GeosunSplat 的数据集加载、scene.dat/scene_policy�
 - 交付态（`GSPLAT_DELIVERY_MODE=ON`）无明文 JSON 边车（`manifest.json` / `supervision.json` 等省略），掩码/深度/法向改由 `.gs/c0`、`.gs/c1`、`.gs/c2` 加载，参数由 `scene.dat` 承载。任何加载层改动须同时兼容普通态与交付态。
 
 ## 3. 掩码与天空盒语义
-- 默认 `mask_mode = "segment_and_ignore"`、`bg_mode = "skybox"`：
+- 默认 `mask_mode = "segment_and_ignore"`、`bg_mode = "skybox"`（室外 5 段语义）：
   - `255`（`Solid Keep` 实心前景）：施加室内外统一的 C1 缺口二次铰链 Alpha 屏障与 5×5 孔洞边缘增密扩散。
-  - `192`（`Transition Keep` 过渡前景，如树冠/细线/玻璃窗/远谷）：满光度监督 + 统一 Skybox 合成，无强不透明度正/反惩罚。
+  - `192`（`Transition Keep` 盒内过渡前景，如树冠/细线/玻璃窗/远谷）：满光度监督 + 统一 Skybox 合成，无强不透明度正/反惩罚。
+  - `176`（`Exterior Transition` 盒外远景过渡）：置零光度/法向/增密/评测/Mesh 权重，钉死盒外 ROI，并在非细结构像素驱动裁剪框出口 `free_space`（不进入天空盒拟合与天空惩罚）。
   - `128`（天空）：施加天空不透明度惩罚；`0`：忽略。
-- 封闭/半室内场景掩码严格为 `{0, 255}`（无 `128`/`192`、未置位 `kFlagHasSolidMaskBand`），`background_sh` 天空盒先验必须锁定 `closed_scene = true`，防止幻想天空盒或挖穿室内天花/洞壁。
+- 封闭/半室内场景掩码严格为 `{0, 255}`（无 `128`/`176`/`192`、未置位 `kFlagHasSolidMaskBand`），`background_sh` 天空盒先验必须锁定 `closed_scene = true`，防止幻想天空盒或挖穿室内天花/洞壁。
 
 ## 4. 稀疏实测 LAS 深度与精简几何监督栈
 - 优先从 `scene.dat`（无 `scene.dat` 时回退 `supervision.json`）读取监督契约：识别到 OpenCV 相机系法向（`kFlagHasNormalsCameraOpenCV` / `opencv_camera`）后将 `normal_loss_space` 从 `auto` 设为 `camera-opencv`；命中米制深度范围（`kFlagHasMetricDepthRanges` 或 `las_*` 线性编码：非零 `[1311, 65535]` 映射每帧 `[min_distance_m, max_distance_m]`，允许单帧全零）时直接构造精确米制锚点，跳过 RANSAC 拟合。

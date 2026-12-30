@@ -288,15 +288,20 @@ namespace geosun::splat::training::kernels {
                 if (is_sky_photo) {
                     // Sensor-captured sky photographs are 8-bit quantized & right-censored at 255
                     // rather than produced by analytic per-channel soft-knee roll-off: invert above-
-                    // knee highlights via max-channel norm and smoothly desaturate sensor-clipped
-                    // highlights (m_lin > 0.88) so minor 1-4 LSB sun-glare clipping asymmetry
-                    // (e.g. RGB = 255, 252, 244) cannot diverge 1/(1 - y) into 4x salmon/orange.
+                    // knee highlights via max-channel norm (hue-preserving for bright blue/sunset skies)
+                    // and smoothly desaturate ONLY multi-channel near-white sensor-clipped glare
+                    // (m_lin > 0.88 && min_lin > 0.72) so minor 1-4 LSB sun-glare clipping asymmetry
+                    // (e.g. RGB = 255, 252, 244) cannot diverge into salmon/orange without whitewashing
+                    // chromatic bright skies (e.g. RGB = 130, 190, 254).
                     const float m_lin = fmaxf(raw_rgb.x, fmaxf(raw_rgb.y, raw_rgb.z));
                     if (m_lin > PPISP_SOFT_KNEE_LIN_START) {
+                        const float min_lin = fminf(raw_rgb.x, fminf(raw_rgb.y, raw_rgb.z));
                         const float clip_t = fminf(1.0f, fmaxf(0.0f, (m_lin - 0.88f) * 10.0f));
-                        raw_rgb.x += clip_t * (m_lin - raw_rgb.x);
-                        raw_rgb.y += clip_t * (m_lin - raw_rgb.y);
-                        raw_rgb.z += clip_t * (m_lin - raw_rgb.z);
+                        const float neutral_t = fminf(1.0f, fmaxf(0.0f, (min_lin - 0.72f) * (1.0f / 0.14f)));
+                        const float desat_t = clip_t * neutral_t;
+                        raw_rgb.x += desat_t * (m_lin - raw_rgb.x);
+                        raw_rgb.y += desat_t * (m_lin - raw_rgb.y);
+                        raw_rgb.z += desat_t * (m_lin - raw_rgb.z);
                         const float inv_scale = ppisp_soft_knee_linear_inv(m_lin) / m_lin;
                         raw_rgb = raw_rgb * inv_scale;
                     }
@@ -632,17 +637,29 @@ namespace geosun::splat::training::kernels {
                 if (aux_nz) {
                     if constexpr (LinearLight) {
                         if (mask_aux_lt_one) {
-                            // raw_loss_input == soft-kneed sRGB output: exact derivative is 0 for x <= 0
-                            // and d(linear_to_srgb)/dy * d(soft_knee)/dx for x > 0.
-                            aux_grad.x = (rgb_after_color.x <= 0.0f)
-                                             ? 0.0f
-                                             : ppisp_linear_soft_knee_to_srgb_bwd_grad(rgb_after_color.x, aux_grad.x);
-                            aux_grad.y = (rgb_after_color.y <= 0.0f)
-                                             ? 0.0f
-                                             : ppisp_linear_soft_knee_to_srgb_bwd_grad(rgb_after_color.y, aux_grad.y);
-                            aux_grad.z = (rgb_after_color.z <= 0.0f)
-                                             ? 0.0f
-                                             : ppisp_linear_soft_knee_to_srgb_bwd_grad(rgb_after_color.z, aux_grad.z);
+                            // raw_loss_input == soft-kneed sRGB output (when camera_idx != -1): exact
+                            // derivative is 0 for x <= 0 and d(linear_to_srgb)/dy * d(soft_knee)/dx for x > 0.
+                            if (camera_idx != -1) {
+                                aux_grad.x = (rgb_after_color.x <= 0.0f)
+                                                 ? 0.0f
+                                                 : ppisp_linear_soft_knee_to_srgb_bwd_grad(rgb_after_color.x, aux_grad.x);
+                                aux_grad.y = (rgb_after_color.y <= 0.0f)
+                                                 ? 0.0f
+                                                 : ppisp_linear_soft_knee_to_srgb_bwd_grad(rgb_after_color.y, aux_grad.y);
+                                aux_grad.z = (rgb_after_color.z <= 0.0f)
+                                                 ? 0.0f
+                                                 : ppisp_linear_soft_knee_to_srgb_bwd_grad(rgb_after_color.z, aux_grad.z);
+                            } else {
+                                aux_grad.x = (rgb_after_color.x <= 0.0f)
+                                                 ? 0.0f
+                                                 : aux_grad.x * ppisp_linear_to_srgb_deriv(rgb_after_color.x);
+                                aux_grad.y = (rgb_after_color.y <= 0.0f)
+                                                 ? 0.0f
+                                                 : aux_grad.y * ppisp_linear_to_srgb_deriv(rgb_after_color.y);
+                                aux_grad.z = (rgb_after_color.z <= 0.0f)
+                                                 ? 0.0f
+                                                 : aux_grad.z * ppisp_linear_to_srgb_deriv(rgb_after_color.z);
+                            }
                         } else if constexpr (ClampAux) {
                             if (camera_idx != -1) {
                                 aux_grad.x = ppisp_linear_soft_knee_to_srgb_bwd_grad(rgb_after_color.x, aux_grad.x);

@@ -184,9 +184,9 @@ __device__ __forceinline__ float ppisp_exposure_value(const float raw) {
 // so intermediate unclamped radiance between BilateralGrid and PPISP round-trips losslessly).
 // Join point: s0 = 0.055 / 1.4 = 0.0392857143f, slope m = ((s0 + 0.055)/1.055)^2.4 / s0 = 1 / 12.9232102f.
 constexpr float PPISP_SRGB_TOE_S0 = 0.0392857143f;
-constexpr float PPISP_SRGB_LINEAR_SLOPE = 0.0773801532f;     // 1.0f / 12.9232102f
+constexpr float PPISP_SRGB_LINEAR_SLOPE = 0.0773801545f;     // 1.0f / 12.9232102f
 constexpr float PPISP_SRGB_INV_LINEAR_SLOPE = 12.9232102f;
-constexpr float PPISP_SRGB_TOE_L0 = 0.0030402477f;           // PPISP_SRGB_TOE_S0 * PPISP_SRGB_LINEAR_SLOPE
+constexpr float PPISP_SRGB_TOE_L0 = 0.0030399346f;           // PPISP_SRGB_TOE_S0 * PPISP_SRGB_LINEAR_SLOPE
 constexpr float PPISP_SOFT_KNEE_LIN_START = 0.83f;           // linear_to_srgb(0.83) = 0.9201 sRGB
 constexpr float PPISP_SOFT_KNEE_LIN_SPAN = 1.0f - PPISP_SOFT_KNEE_LIN_START; // 0.17f
 

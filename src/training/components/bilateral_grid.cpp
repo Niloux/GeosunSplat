@@ -402,7 +402,8 @@ namespace geosun::splat::training {
                                  geosun::splat::core::Tensor* obs_weight_out,
                                  const geosun::splat::core::Tensor* prev_ev_in,
                                  geosun::splat::core::Tensor* ev_out,
-                                 const geosun::splat::core::Tensor& alpha_hw) {
+                                 const geosun::splat::core::Tensor& alpha_hw,
+                                 geosun::splat::core::Tensor* total_ev_out) {
         (void)validate_image_tensor(rgb, "BilateralGrid::apply_to");
         const auto rgb_cont = rgb.is_contiguous() ? rgb : rgb.contiguous();
         if (!output.is_valid() ||
@@ -417,7 +418,7 @@ namespace geosun::splat::training {
         rgb_cont.sync_to_stream(stream);
         output.sync_to_stream(stream);
         apply_into(rgb_cont, output, image_idx, guidance, modulation_frame_idx,
-                   ppisp_ev_ptr, obs_weight_out, prev_ev_in, ev_out, alpha_hw);
+                   ppisp_ev_ptr, obs_weight_out, prev_ev_in, ev_out, alpha_hw, total_ev_out);
         output.set_stream(stream);
     }
 
@@ -665,7 +666,10 @@ namespace geosun::splat::training {
             const bool linear_light_ch0 =
                 config_.linear_light && (parameterization_ == BilateralGridParameterization::ExposureChroma);
             accumulate_cell_support(
-                in_cont.ptr<float>(), guide_ptr, alpha_ptr, in_layout.height, in_layout.width, stream);
+                in_cont.ptr<float>(), guide_ptr, bg_ptr != nullptr ? alpha_ptr : nullptr,
+                in_layout.height, in_layout.width, stream,
+                /*grad_output_chw=*/nullptr, mask_f32, mask_u8,
+                mask_segment_and_ignore, mask_ignore);
             kernels::launch_bilateral_grid_project_support_zero_dc(
                 grid_ch0, cell_support_.ptr<float>(), identity_mean_.ptr<float>(),
                 1, grid_guidance_, grid_height_, grid_width_, stream, linear_light_ch0);
@@ -688,7 +692,8 @@ namespace geosun::splat::training {
                                    geosun::splat::core::Tensor* obs_weight_out,
                                    const geosun::splat::core::Tensor* prev_ev_in,
                                    geosun::splat::core::Tensor* ev_out,
-                                   const geosun::splat::core::Tensor& alpha_hw) {
+                                   const geosun::splat::core::Tensor& alpha_hw,
+                                   geosun::splat::core::Tensor* total_ev_out) {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::apply: image_idx out of range");
         }
@@ -726,17 +731,18 @@ namespace geosun::splat::training {
             }
             float* obs_ptr = ensure_obs_weight_buffer(obs_weight_out, layout.height, layout.width, stream);
             float* ev_out_ptr = ensure_obs_weight_buffer(ev_out, layout.height, layout.width, stream);
+            float* total_ev_ptr = ensure_obs_weight_buffer(total_ev_out, layout.height, layout.width, stream);
             kernels::launch_bilateral_grid_slice_forward_exposure_chroma_chw(
                 grid_ptr, rgb.ptr<float>(), output.ptr<float>(),
                 grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
                 offset_ptr, guidance_ptr, stream, gate_ptr, ppisp_ev_ptr, obs_ptr, prev_ev_ptr, ev_out_ptr,
-                config_.linear_light, alpha_ptr);
+                config_.linear_light, alpha_ptr, total_ev_ptr);
             return;
         }
 
         if ((num_mod_frames_ > 0 && modulation_frame_idx >= 0) ||
             ppisp_ev_ptr != nullptr || obs_weight_out != nullptr ||
-            prev_ev_in != nullptr || ev_out != nullptr ||
+            prev_ev_in != nullptr || ev_out != nullptr || total_ev_out != nullptr ||
             (alpha_hw.is_valid() && alpha_hw.numel() > 0)) {
             throw std::invalid_argument(
                 "BilateralGrid::apply: modulation gate, PPISP EV, alpha_hw, and obs_weight/EV buffers require CHW layout");
@@ -874,6 +880,17 @@ namespace geosun::splat::training {
             obs_ptr = obs_cont.ptr<float>();
         }
 
+        rgb_cont.sync_to_stream(stream);
+        main_grad.sync_to_stream(stream);
+        aux_grad.sync_to_stream(stream);
+        if (guidance_map.is_valid())
+            guidance_map.sync_to_stream(stream);
+        if (config_.zero_dc_per_image) {
+            // Accumulate masked cell support before the in-place backward kernel overwrites main_grad.
+            accumulate_cell_support(
+                rgb_cont.ptr<float>(), guidance_ptr, alpha_ptr, layout.height, layout.width, stream,
+                main_grad.ptr<float>());
+        }
         kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw_dual(
             grid_ptr, rgb_cont.ptr<float>(), main_grad.ptr<float>(),
             grad_grid_ptr, main_grad.ptr<float>(),
@@ -881,13 +898,6 @@ namespace geosun::splat::training {
             grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
             offset_ptr, guidance_ptr, stream, gate_ptr, grad_gate_ptr,
             config_.linear_light, alpha_ptr, grad_alpha_ptr, obs_ptr);
-        if (config_.zero_dc_per_image) {
-            rgb_cont.sync_to_stream(stream);
-            if (guidance_map.is_valid())
-                guidance_map.sync_to_stream(stream);
-            accumulate_cell_support(
-                rgb_cont.ptr<float>(), guidance_ptr, alpha_ptr, layout.height, layout.width, stream);
-        }
         if (grad_alpha_unpremul_hw != nullptr) {
             grad_alpha_unpremul_hw->set_stream(stream);
         }
@@ -933,7 +943,8 @@ namespace geosun::splat::training {
                                       geosun::splat::core::Tensor* obs_weight_out,
                                       const geosun::splat::core::Tensor& bg_rgb,
                                       const geosun::splat::core::Tensor& alpha_hw,
-                                      geosun::splat::core::Tensor* fg_out) {
+                                      geosun::splat::core::Tensor* fg_out,
+                                      geosun::splat::core::Tensor* total_ev_out) {
         if (first_image_idx < 0 || first_image_idx >= first.num_images_)
             throw std::out_of_range("BilateralGrid::apply_pair_to: first_image_idx out of range");
         if (second_image_idx < 0 || second_image_idx >= second.num_images_)
@@ -1036,6 +1047,7 @@ namespace geosun::splat::training {
         const float* grid2_ptr = second.device_slice(second.resident_grids_, second.resident_slot(second_image_idx));
         const float* gate1_ptr = first.modulation_gate_ptr(first_modulation_frame_idx, stream);
         float* obs_ptr = ensure_obs_weight_buffer(obs_weight_out, layout.height, layout.width, stream);
+        float* total_ev_ptr = ensure_obs_weight_buffer(total_ev_out, layout.height, layout.width, stream);
         kernels::launch_bilateral_grid_slice_forward_exposure_chroma_chw_pair(
             grid1_ptr, first.shared_offset_.ptr<float>(), guide1.ptr<float>(),
             grid2_ptr, second.shared_offset_.ptr<float>(), guide2.ptr<float>(),
@@ -1044,7 +1056,7 @@ namespace geosun::splat::training {
             layout.height, layout.width, stream,
             glare_ptr, glare_h, glare_w,
             gate1_ptr, ppisp_ev_ptr, obs_ptr,
-            bg_ptr, alpha_ptr, fg_out_ptr, first.config_.linear_light);
+            bg_ptr, alpha_ptr, fg_out_ptr, first.config_.linear_light, total_ev_ptr);
         output.set_stream(stream);
     }
 
@@ -1196,6 +1208,20 @@ namespace geosun::splat::training {
             first.slice_grad_zeroed_ = false;
             second.slice_grad_zeroed_ = false;
             float* grad_gate1_ptr = first.prepare_modulation_gate_grad(first_modulation_frame_idx, stream);
+            // Accumulate masked cell support before the in-place pair backward kernel overwrites
+            // main_grad, evaluating first(rgb) inline for second so its omega matches the sequential path.
+            if (first.config_.zero_dc_per_image) {
+                first.accumulate_cell_support(
+                    rgb_cont.ptr<float>(), guide1.ptr<float>(), alpha_ptr, layout.height, layout.width, stream,
+                    main_grad.ptr<float>());
+            }
+            if (second.config_.zero_dc_per_image) {
+                second.accumulate_cell_support(
+                    rgb_cont.ptr<float>(), guide2.ptr<float>(), alpha_ptr, layout.height, layout.width, stream,
+                    main_grad.ptr<float>(), nullptr, nullptr, false, false,
+                    grid1_ptr, first.shared_offset_.ptr<float>(), guide1.ptr<float>(), gate1_ptr,
+                    first.config_.linear_light);
+            }
             kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw_pair(
                 grid1_ptr, first.shared_offset_.ptr<float>(), guide1.ptr<float>(), grad_grid1_ptr,
                 grid2_ptr, second.shared_offset_.ptr<float>(), guide2.ptr<float>(), grad_grid2_ptr,
@@ -1205,14 +1231,6 @@ namespace geosun::splat::training {
                 layout.height, layout.width, stream, gate1_ptr, grad_gate1_ptr,
                 bg_ptr, obs_ptr, grad_alpha_ptr, scale_grad_fg_by_obs,
                 first.config_.linear_light, alpha_ptr);
-            if (first.config_.zero_dc_per_image) {
-                first.accumulate_cell_support(
-                    rgb_cont.ptr<float>(), guide1.ptr<float>(), alpha_ptr, layout.height, layout.width, stream);
-            }
-            if (second.config_.zero_dc_per_image) {
-                second.accumulate_cell_support(
-                    rgb_cont.ptr<float>(), guide2.ptr<float>(), alpha_ptr, layout.height, layout.width, stream);
-            }
         } else {
             kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw_pair_rgb_only(
                 grid1_ptr, first.shared_offset_.ptr<float>(), guide1.ptr<float>(),
@@ -1348,21 +1366,25 @@ namespace geosun::splat::training {
                 obs_cont.sync_to_stream(stream);
                 obs_ptr = obs_cont.ptr<float>();
             }
+            rgb_cont.sync_to_stream(stream);
+            grad_output.sync_to_stream(stream);
+            grad_rgb.sync_to_stream(stream);
+            if (guidance_map.is_valid())
+                guidance_map.sync_to_stream(stream);
             if (accumulate_grid_grad) {
                 float* grad_gate_ptr = prepare_modulation_gate_grad(modulation_frame_idx, stream);
+                if (config_.zero_dc_per_image) {
+                    // Accumulate masked cell support before backward overwrites grad_rgb (which may alias grad_output).
+                    accumulate_cell_support(
+                        rgb_cont.ptr<float>(), guidance_ptr, alpha_ptr, layout.height, layout.width, stream,
+                        grad_output.ptr<float>());
+                }
                 kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw(
                     grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(),
                     grad_grid_ptr, grad_rgb.ptr<float>(),
                     grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
                     offset_ptr, guidance_ptr, stream, gate_ptr, grad_gate_ptr,
                     config_.linear_light, alpha_ptr, grad_alpha_ptr, obs_ptr);
-                if (config_.zero_dc_per_image) {
-                    rgb_cont.sync_to_stream(stream);
-                    if (guidance_map.is_valid())
-                        guidance_map.sync_to_stream(stream);
-                    accumulate_cell_support(
-                        rgb_cont.ptr<float>(), guidance_ptr, alpha_ptr, layout.height, layout.width, stream);
-                }
             } else {
                 kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw_rgb_only(
                     grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(),
@@ -1537,7 +1559,17 @@ namespace geosun::splat::training {
         const float* alpha_hw,
         const int h,
         const int w,
-        const cudaStream_t stream) {
+        const cudaStream_t stream,
+        const float* grad_output_chw,
+        const float* mask_f32_hw,
+        const unsigned char* mask_u8_hw,
+        const bool mask_segment_and_ignore,
+        const bool mask_ignore,
+        const float* prev_grid,
+        const float* prev_shared_offset,
+        const float* prev_guidance_hw,
+        const float* prev_gate_ptr,
+        const bool prev_linear_light) {
         if (frozen_ || rgb_chw == nullptr || h <= 0 || w <= 0)
             return;
         const size_t spatial = static_cast<size_t>(grid_guidance_) *
@@ -1552,7 +1584,9 @@ namespace geosun::splat::training {
         cell_support_.sync_to_stream(stream);
         kernels::launch_bilateral_grid_accumulate_cell_support(
             cell_support_.ptr<float>(), rgb_chw, guidance_hw, alpha_hw,
-            grid_guidance_, grid_height_, grid_width_, h, w, stream);
+            grid_guidance_, grid_height_, grid_width_, h, w, stream,
+            grad_output_chw, mask_f32_hw, mask_u8_hw, mask_segment_and_ignore, mask_ignore,
+            prev_grid, prev_shared_offset, prev_guidance_hw, prev_gate_ptr, prev_linear_light);
         cell_support_.set_stream(stream);
         cell_support_valid_ = true;
     }
@@ -2278,6 +2312,9 @@ namespace geosun::splat::training {
         moment_bounds_ = std::move(moment_bounds);
         slice_grad_ = std::move(slice_grad);
         slice_grad_zeroed_ = false;
+        cell_support_ = {};
+        cell_support_valid_ = false;
+        init_scratch_ = {};
         tv_temp_buffer_ = std::move(tv_temp_buffer);
         tv_loss_scalar_ = std::move(tv_loss_scalar);
         last_step_ = std::move(last_step);

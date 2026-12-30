@@ -51,7 +51,8 @@ namespace geosun::splat::training::kernels {
         const float* prev_ev_hw = nullptr,
         float* ev_out_hw = nullptr,
         bool linear_light = false,
-        const float* alpha_hw = nullptr);
+        const float* alpha_hw = nullptr,
+        float* total_ev_out_hw = nullptr);
 
     void launch_bilateral_grid_slice_backward_exposure_chroma_chw(
         const float* grid, const float* rgb, const float* grad_output,
@@ -121,7 +122,8 @@ namespace geosun::splat::training::kernels {
         const float* bg_chw = nullptr,
         const float* alpha_hw = nullptr,
         float* fg_out_chw = nullptr,
-        bool linear_light = false);
+        bool linear_light = false,
+        float* total_ev_out_hw = nullptr);
 
     // Fused series-pair CHW backward (requires identical grid dims L, H, W and non-null guidance maps):
     // Recomputes rgb1 = grid1(rgb, guide1) in registers, runs grid2 backward (accumulating grad_grid2),
@@ -169,13 +171,15 @@ namespace geosun::splat::training::kernels {
         const float* ppisp_ev_ptr,
         float* obs_weight_out,
         int h, int w,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        float* total_ev_out = nullptr);
 
     // Residual-SNR-modulated splat gradient weight: preserves exact w_gain suppression inside the
     // 8-bit dark sensor noise floor (|I_corr - I_gt| <= 6/255) while restoring photometric carving
     // gradients on macroscopic floaters hiding inside negative-EV bilateral cells, and suppresses
-    // right-censored sensor-clipped overexposure pull under positive-EV gain boost when raw_rgb_chw
-    // is provided.
+    // right-censored sensor-clipped overexposure pull under positive-EV gain boost. When
+    // total_ev_hw is provided, the positive/negative EV regime is determined directly from total_ev
+    // rather than inferred from y_corr > y_raw (avoiding dark/clipped/glare misclassifications).
     void launch_build_residual_snr_splat_obs_weight(
         const float* obs_weight_hw,
         const float* corrected_rgb_chw,
@@ -184,7 +188,8 @@ namespace geosun::splat::training::kernels {
         float* splat_obs_weight_out,
         int h, int w,
         cudaStream_t stream = nullptr,
-        const float* raw_rgb_chw = nullptr);
+        const float* raw_rgb_chw = nullptr,
+        const float* total_ev_hw = nullptr);
 
     void launch_apply_obs_weight_chw_inplace(
         float* grad_chw,
@@ -328,7 +333,17 @@ namespace geosun::splat::training::kernels {
         const float* guidance_hw,
         const float* alpha_hw,
         int L, int H, int W, int h, int w,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        const float* grad_output_chw = nullptr,
+        const float* mask_f32_hw = nullptr,
+        const unsigned char* mask_u8_hw = nullptr,
+        bool mask_segment_and_ignore = false,
+        bool mask_ignore = false,
+        const float* prev_grid = nullptr,
+        const float* prev_shared_offset = nullptr,
+        const float* prev_guidance_hw = nullptr,
+        const float* prev_gate_ptr = nullptr,
+        bool prev_linear_light = false);
 
     void launch_bilateral_grid_project_support_zero_dc_grad(
         float* grad_grid,

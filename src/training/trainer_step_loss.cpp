@@ -1183,7 +1183,13 @@ namespace geosun::splat::training {
         auto& edge_weight_map = ctx.edge_weight_map;
         auto& corrected_structure = ctx.corrected_structure;
         auto& r_output = ctx.r_output;
-                        const float gain = fit ? std::max(step_params.thin_structure_weight, step_params.densify_structure_weight)
+                        const bool ext_fs_needs_thin =
+                            cropbox_ && !cropbox_->inverse && mask_solid_band_authored_ && use_mask &&
+                            step_params.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore;
+                        const float gain = fit
+                                               ? std::max({step_params.thin_structure_weight,
+                                                           step_params.densify_structure_weight,
+                                                           ext_fs_needs_thin ? 1.0f : 0.0f})
                                                : step_params.thin_structure_weight;
                         const bool borrow_ridge_scratch = gsplat_ctx.has_value() && loss_step_scratch_;
                         if (borrow_ridge_scratch) {
@@ -1721,7 +1727,8 @@ namespace geosun::splat::training {
                                     glare_active ? cam_light_slot : -1,
                                     bilat_frame_slot, ppisp_ev_ptr, &obs_weight_map_,
                                     bg_tile_contig, alpha_2d_contig,
-                                    extract_fg_inline ? &fg_base_buf_ : nullptr);
+                                    extract_fg_inline ? &fg_base_buf_ : nullptr,
+                                    &total_ev_map_);
                                 if (extract_fg_inline) {
                                     fg_base = fg_base_buf_;
                                 }
@@ -1736,7 +1743,8 @@ namespace geosun::splat::training {
                                     *bilateral_grid_, bilat_frame_slot, depth_guide,
                                     fg_base, scene_lit_buf_,
                                     camera_veiling_glare_->grid(), cam_light_slot,
-                                    bilat_frame_slot, ppisp_ev_ptr, &obs_weight_map_);
+                                    bilat_frame_slot, ppisp_ev_ptr, &obs_weight_map_,
+                                    {}, {}, nullptr, &total_ev_map_);
                                 scene_lit = scene_lit_buf_;
                                 glare_fused_in_pair = true;
                                 obs_weight_valid = true;
@@ -1748,7 +1756,8 @@ namespace geosun::splat::training {
                                     *bilateral_grid_, bilat_frame_slot, depth_guide,
                                     fg_base, bilat_out_buf_,
                                     {}, -1,
-                                    bilat_frame_slot, ppisp_ev_ptr, &obs_weight_map_);
+                                    bilat_frame_slot, ppisp_ev_ptr, &obs_weight_map_,
+                                    {}, {}, nullptr, &total_ev_map_);
                                 grid_out = bilat_out_buf_;
                                 obs_weight_valid = true;
                                 nvtxRangePop();
@@ -1762,7 +1771,8 @@ namespace geosun::splat::training {
                                         grid_active_this_iter ? nullptr : &obs_weight_map_,
                                         nullptr,
                                         grid_active_this_iter ? &obs_weight_map_ : nullptr,
-                                        bg_separate ? alpha_2d_contig : geosun::splat::core::Tensor{});
+                                        bg_separate ? alpha_2d_contig : geosun::splat::core::Tensor{},
+                                        grid_active_this_iter ? nullptr : &total_ev_map_);
                                     cam_light_unclamped = cam_light_out_buf_;
                                     grid_input_saved = cam_light_unclamped;
                                     if (!grid_active_this_iter)
@@ -1779,7 +1789,8 @@ namespace geosun::splat::training {
                                         -1, ppisp_ev_ptr, &obs_weight_map_,
                                         cam_light_active ? &obs_weight_map_ : nullptr,
                                         nullptr,
-                                        bg_separate ? alpha_2d_contig : geosun::splat::core::Tensor{});
+                                        bg_separate ? alpha_2d_contig : geosun::splat::core::Tensor{},
+                                        &total_ev_map_);
                                     grid_out = bilat_out_buf_;
                                     obs_weight_valid = true;
                                     nvtxRangePop();
@@ -1805,10 +1816,21 @@ namespace geosun::splat::training {
                                     obs_weight_map_ = geosun::splat::core::Tensor::empty(
                                         obs_shape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
                                 }
+                                if (!total_ev_map_.is_valid() ||
+                                    total_ev_map_.device() != geosun::splat::core::Device::CUDA ||
+                                    total_ev_map_.dtype() != geosun::splat::core::DataType::Float32 ||
+                                    total_ev_map_.shape() != obs_shape ||
+                                    !total_ev_map_.is_contiguous()) {
+                                    total_ev_map_ = geosun::splat::core::Tensor::empty(
+                                        obs_shape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
+                                }
                                 obs_weight_map_.sync_to_stream(obs_stream);
                                 obs_weight_map_.set_stream(obs_stream);
+                                total_ev_map_.sync_to_stream(obs_stream);
+                                total_ev_map_.set_stream(obs_stream);
                                 kernels::launch_fill_obs_weight_from_ppisp_ev(
-                                    ppisp_ev_ptr, obs_weight_map_.ptr<float>(), obs_h, obs_w, obs_stream);
+                                    ppisp_ev_ptr, obs_weight_map_.ptr<float>(), obs_h, obs_w, obs_stream,
+                                    total_ev_map_.ptr<float>());
                                 obs_weight_valid = true;
                             }
 
@@ -1897,6 +1919,15 @@ namespace geosun::splat::training {
                                 gt_cont.sync_to_stream(obs_stream);
                                 splat_obs_weight_map_.sync_to_stream(obs_stream);
                                 splat_obs_weight_map_.set_stream(obs_stream);
+                                const float* total_ev_ptr = nullptr;
+                                if (total_ev_map_.is_valid() &&
+                                    total_ev_map_.device() == geosun::splat::core::Device::CUDA &&
+                                    total_ev_map_.dtype() == geosun::splat::core::DataType::Float32 &&
+                                    total_ev_map_.shape() == obs_weight_map_.shape() &&
+                                    total_ev_map_.is_contiguous()) {
+                                    total_ev_map_.sync_to_stream(obs_stream);
+                                    total_ev_ptr = total_ev_map_.ptr<float>();
+                                }
                                 kernels::launch_build_residual_snr_splat_obs_weight(
                                     obs_weight_map_.ptr<float>(),
                                     corr_cont.ptr<float>(),
@@ -1910,7 +1941,8 @@ namespace geosun::splat::training {
                                     static_cast<int>(obs_weight_map_.shape()[0]),
                                     static_cast<int>(obs_weight_map_.shape()[1]),
                                     obs_stream,
-                                    raw_ptr);
+                                    raw_ptr,
+                                    total_ev_ptr);
                                 splat_obs_weight_valid = true;
                             } else if (obs_weight_valid && obs_weight_map_.is_valid()) {
                                 splat_obs_weight_map_ = obs_weight_map_;
@@ -2626,6 +2658,7 @@ namespace geosun::splat::training {
                             adapted_target_depth.is_valid() && adapted_target_depth.ndim() == 2 &&
                             adapted_target_depth.numel() > 0;
                         const bool ext_fs_eligible =
+                            gsplat_ctx && gsplat_ctx->channels != 3u &&
                             cropbox_ && !cropbox_->inverse && mask_solid_band_authored_ &&
                             use_mask &&
                             step_params.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore &&
@@ -3407,8 +3440,12 @@ namespace geosun::splat::training {
                                     if (ppisp_frozen_) {
                                         ppisp_->backward_rgb_only_in_place(
                                             scene_lit, raster_grad, cam->camera_id(), cam->uid(), true);
+                                        // In linear_light mode raw_loss_input passed through soft_knee_linear
+                                        // (always < 1.0), so the open-unit-interval mask above kept highlights
+                                        // active; apply the exact soft_knee derivative via clamp_without_crf=true.
                                         ppisp_->backward_rgb_only_in_place(
-                                            scene_lit, raw_grad, cam->camera_id(), cam->uid(), false);
+                                            scene_lit, raw_grad, cam->camera_id(), cam->uid(),
+                                            ppisp_->get_config().linear_light);
                                     } else {
                                         ppisp_->backward_dual_in_place(
                                             scene_lit, raster_grad, raw_grad, cam->camera_id(), cam->uid(), true, false,

@@ -594,7 +594,10 @@ namespace geosun::splat::training {
                                         ? GsplatRenderMode::RGB_D_N
                                     : ((ctx.update_gaussians_this_iter &&
                                         ((step_params.use_depth_loss && step_params.depth_loss_weight > 0.f) ||
-                                         roi_surface_weights)) ||
+                                         roi_surface_weights ||
+                                         (cropbox_ && !cropbox_->inverse && mask_solid_band_authored_ &&
+                                          step_params.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore &&
+                                          (cam->has_mask() || (step_params.use_alpha_as_mask && cam->has_alpha()))))) ||
                                        (step_params.use_exposure_correction &&
                                         (camera_light_grid_ ||
                                          (bilateral_grid_ &&

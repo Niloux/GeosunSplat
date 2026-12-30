@@ -745,6 +745,7 @@ namespace geosun::splat::training {
         scene_lit_buf_ = {};
         corrected_image_buf_ = {};
         obs_weight_map_ = {};
+        total_ev_map_ = {};
         splat_obs_weight_map_ = {};
         grad_scene_total_buf_ = {};
         raw_grad_buf_ = {};

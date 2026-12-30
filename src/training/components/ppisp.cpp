@@ -1559,13 +1559,15 @@ namespace geosun::splat::training {
 
     void PPISP::serialize_inference(std::ostream& os) const {
         constexpr uint32_t INFERENCE_MAGIC = 0x4C465049; // "LFPI" - PPISP Inference
-        constexpr uint32_t INFERENCE_VERSION = 1;
+        constexpr uint32_t INFERENCE_VERSION = 2;
 
         os.write(reinterpret_cast<const char*>(&INFERENCE_MAGIC), sizeof(INFERENCE_MAGIC));
         os.write(reinterpret_cast<const char*>(&INFERENCE_VERSION), sizeof(INFERENCE_VERSION));
 
         os.write(reinterpret_cast<const char*>(&num_cameras_), sizeof(num_cameras_));
         os.write(reinterpret_cast<const char*>(&num_frames_), sizeof(num_frames_));
+        const uint32_t mode_flags = config_.linear_light ? 1u : 0u;
+        os.write(reinterpret_cast<const char*>(&mode_flags), sizeof(mode_flags));
 
         os << exposure_params_;
         os << vignetting_params_;
@@ -1575,7 +1577,8 @@ namespace geosun::splat::training {
 
     void PPISP::deserialize_inference(std::istream& is) {
         constexpr uint32_t INFERENCE_MAGIC = 0x4C465049;
-        constexpr uint32_t INFERENCE_VERSION = 1;
+        constexpr uint32_t INFERENCE_VERSION_MIN = 1;
+        constexpr uint32_t INFERENCE_VERSION_MAX = 2;
 
         uint32_t magic, version;
         is.read(reinterpret_cast<char*>(&magic), sizeof(magic));
@@ -1584,12 +1587,17 @@ namespace geosun::splat::training {
         if (magic != INFERENCE_MAGIC) {
             throw std::runtime_error("Invalid PPISP inference file");
         }
-        if (version != INFERENCE_VERSION) {
+        if (version < INFERENCE_VERSION_MIN || version > INFERENCE_VERSION_MAX) {
             throw std::runtime_error("Unsupported PPISP inference version");
         }
 
         is.read(reinterpret_cast<char*>(&num_cameras_), sizeof(num_cameras_));
         is.read(reinterpret_cast<char*>(&num_frames_), sizeof(num_frames_));
+        uint32_t mode_flags = 0u;
+        if (version >= 2) {
+            is.read(reinterpret_cast<char*>(&mode_flags), sizeof(mode_flags));
+        }
+        config_.linear_light = ((mode_flags & 1u) != 0u);
 
         is >> exposure_params_;
         is >> vignetting_params_;

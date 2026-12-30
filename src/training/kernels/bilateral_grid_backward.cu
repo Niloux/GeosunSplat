@@ -6,6 +6,7 @@
 #include "training/core/memory_ops.cuh"
 #include "training/joint_adam_codec.cuh"
 #include "training/kernels/bilateral_grid.cuh"
+#include "training/kernels/mask_preprocess.hpp"
 #include "ppisp_math_bwd.cuh"
 #include <algorithm>
 #include <cassert>
@@ -2086,11 +2087,21 @@ namespace geosun::splat::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.anchor_band_mean");
     }
 
+    template <bool kPrevLinearLight>
     __global__ void bilateral_grid_accumulate_cell_support_kernel(
         float* __restrict__ support_lhw,
         const float* __restrict__ rgb_chw,
         const float* __restrict__ guidance_hw,
         const float* __restrict__ alpha_hw,
+        const float* __restrict__ grad_output_chw,
+        const float* __restrict__ mask_f32_hw,
+        const unsigned char* __restrict__ mask_u8_hw,
+        const bool mask_segment_and_ignore,
+        const bool mask_ignore,
+        const float* __restrict__ prev_grid,
+        const float* __restrict__ prev_shared_offset,
+        const float* __restrict__ prev_guidance_hw,
+        const float* __restrict__ prev_gate_ptr,
         const int L, const int H, const int W,
         const int h, const int w,
         const int step, const int sw, const int sh) {
@@ -2102,6 +2113,34 @@ namespace geosun::splat::training::kernels {
         const int hi = min(sy * step + (step >> 1), h - 1);
         const int wi = min(sx * step + (step >> 1), w - 1);
         const int idx = hi * w + wi;
+        const int hw = h * w;
+
+        // Exclude masked-out / unsupervised pixels (0 Ignore, 128 Sky, 176 Exterior, corner wedges)
+        // so zero_dc_per_image P^T never injects drift gradients into masked-out grid cells.
+        if (grad_output_chw != nullptr) {
+            const float gr = grad_output_chw[0 * hw + idx];
+            const float gg = grad_output_chw[1 * hw + idx];
+            const float gb = grad_output_chw[2 * hw + idx];
+            if ((gr == 0.0f && gg == 0.0f && gb == 0.0f) ||
+                !isfinite(gr) || !isfinite(gg) || !isfinite(gb)) {
+                return;
+            }
+        }
+        if (mask_f32_hw != nullptr || mask_u8_hw != nullptr) {
+            if (mask_segment_and_ignore) {
+                const bool keep = mask_f32_hw != nullptr
+                                      ? (isfinite(mask_f32_hw[idx]) && mask_f32_hw[idx] > kMaskInBoxKeepMin)
+                                      : (mask_u8_hw[idx] > kMaskInBoxKeepByteMin);
+                if (!keep)
+                    return;
+            } else if (mask_ignore) {
+                const bool keep = mask_f32_hw != nullptr
+                                      ? (isfinite(mask_f32_hw[idx]) && mask_f32_hw[idx] > 0.5f)
+                                      : (mask_u8_hw[idx] > 127u);
+                if (!keep)
+                    return;
+            }
+        }
 
         float alpha = 1.0f;
         if (alpha_hw != nullptr) {
@@ -2111,7 +2150,6 @@ namespace geosun::splat::training::kernels {
             alpha = fminf(1.0f, alpha);
         }
 
-        const int hw = h * w;
         const float ir = rgb_chw[0 * hw + idx];
         const float ig = rgb_chw[1 * hw + idx];
         const float ib = rgb_chw[2 * hw + idx];
@@ -2119,9 +2157,50 @@ namespace geosun::splat::training::kernels {
             return;
 
         const float inv_a = (alpha_hw != nullptr) ? (1.0f / fmaxf(alpha, kUnpremulAlphaFloor)) : 1.0f;
-        const float sr = fminf(1.5f, fmaxf(0.0f, ir * inv_a));
-        const float sg = fminf(1.5f, fmaxf(0.0f, ig * inv_a));
-        const float sb = fminf(1.5f, fmaxf(0.0f, ib * inv_a));
+        float sr = fminf(1.5f, fmaxf(0.0f, ir * inv_a));
+        float sg = fminf(1.5f, fmaxf(0.0f, ig * inv_a));
+        float sb = fminf(1.5f, fmaxf(0.0f, ib * inv_a));
+
+        const float x = (w > 1) ? (static_cast<float>(wi) / static_cast<float>(w - 1) * static_cast<float>(W - 1)) : 0.0f;
+        const float y = (h > 1) ? (static_cast<float>(hi) / static_cast<float>(h - 1) * static_cast<float>(H - 1)) : 0.0f;
+        const int x0 = static_cast<int>(floorf(x));
+        const int y0 = static_cast<int>(floorf(y));
+        const int x1 = min(x0 + 1, W - 1);
+        const int y1 = min(y0 + 1, H - 1);
+        const float fx = x - static_cast<float>(x0);
+        const float fy = y - static_cast<float>(y0);
+
+        if (prev_grid != nullptr) {
+            float g1 = 0.5f;
+            if (prev_guidance_hw != nullptr) {
+                const float gv = prev_guidance_hw[idx];
+                g1 = isfinite(gv) ? fminf(1.0f, fmaxf(0.0f, gv)) : 0.5f;
+            } else {
+                g1 = fminf(1.0f, fmaxf(0.0f, 0.299f * ir + 0.587f * ig + 0.114f * ib));
+            }
+            const float z1f = g1 * static_cast<float>(L - 1);
+            const int z1_fl = static_cast<int>(floorf(z1f));
+            const int z10 = min(max(z1_fl, 0), L - 1);
+            const int z11 = min(max(z1_fl + 1, 0), L - 1);
+            const float fz1 = z1f - static_cast<float>(z10);
+            float sampled1[9];
+            sample_exposure_chroma_grid_bwd(
+                prev_grid, L, H, W, x0, y0, z10, x1, y1, z11, fx, fy, fz1,
+                prev_shared_offset, sampled1);
+            if (prev_gate_ptr != nullptr) {
+                const float graw = *prev_gate_ptr;
+                const float gate = isfinite(graw) ? fminf(1.0f, fmaxf(0.0f, graw)) : 1.0f;
+#pragma unroll
+                for (int ci = 0; ci < 9; ++ci)
+                    sampled1[ci] *= gate;
+            }
+            float m1r = 0.0f, m1g = 0.0f, m1b = 0.0f;
+            apply_sampled_exposure_chroma_bwd<kPrevLinearLight>(sr, sg, sb, sampled1, m1r, m1g, m1b);
+            sr = fminf(1.5f, fmaxf(0.0f, m1r));
+            sg = fminf(1.5f, fmaxf(0.0f, m1g));
+            sb = fminf(1.5f, fmaxf(0.0f, m1b));
+        }
+
         const float y_fg = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb;
         // Gauss-Newton sRGB L2 sensitivity weight ||d(PPISP)/d(ev)||_2^2 ~ alpha^2 * (Y_srgb^2 + eps^2):
         // orthogonalizes BilateralGrid against PPISP frame exposure/color on well-lit foreground
@@ -2130,26 +2209,18 @@ namespace geosun::splat::training::kernels {
         if (!(omega > 0.0f))
             return;
 
-        const float x = (w > 1) ? (static_cast<float>(wi) / static_cast<float>(w - 1) * static_cast<float>(W - 1)) : 0.0f;
-        const float y = (h > 1) ? (static_cast<float>(hi) / static_cast<float>(h - 1) * static_cast<float>(H - 1)) : 0.0f;
         float guidance = 0.5f;
         if (guidance_hw != nullptr) {
             const float g = guidance_hw[idx];
             guidance = isfinite(g) ? fminf(1.0f, fmaxf(0.0f, g)) : 0.5f;
         } else {
-            guidance = fminf(1.0f, fmaxf(0.0f, 0.299f * ir + 0.587f * ig + 0.114f * ib));
+            guidance = fminf(1.0f, fmaxf(0.0f, (0.299f * sr + 0.587f * sg + 0.114f * sb) * alpha));
         }
         const float z = guidance * static_cast<float>(L - 1);
 
-        const int x0 = static_cast<int>(floorf(x));
-        const int y0 = static_cast<int>(floorf(y));
         const int z_fl = static_cast<int>(floorf(z));
-        const int x1 = min(x0 + 1, W - 1);
-        const int y1 = min(y0 + 1, H - 1);
         const int z0 = min(max(z_fl, 0), L - 1);
         const int z1 = min(max(z_fl + 1, 0), L - 1);
-        const float fx = x - static_cast<float>(x0);
-        const float fy = y - static_cast<float>(y0);
         const float fz = z - static_cast<float>(z0);
         const float omx = 1.0f - fx;
         const float omy = 1.0f - fy;
@@ -2227,10 +2298,47 @@ namespace geosun::splat::training::kernels {
             if (use_unit_srgb_gain) {
                 // Unit support-weighted effective sRGB gain manifold for linear-light ch0:
                 //   sum_{a_i > 0} a_i * (2^{(g_i - delta * chi_i) / 2.2} - 1) = 0.
-                // Matches the sRGB L1/L2/SSIM loss Jacobian and eval_photo_align stationary point
-                // while writing strictly 0 to unsupported cells (a_i == 0 -> chi_i == 0).
+                // Start from the closed-form chi == 1 solution delta_0 = 2.2 * log2(sum(a_i * 2^{g_i/2.2}) / sum(a_i))
+                // so large negative EVs (-3.5..-4.0 EV) converge to machine precision within 3 Newton steps.
                 constexpr float kSlopeScale = 0.6931471805599453f * kInvSrgbGamma;
-                float delta = 0.0f;
+                float sum_ag = 0.0f;
+                float sum_a = 0.0f;
+                for (int i = tid; i < spatial; i += BLOCK_SIZE) {
+                    const float a_raw = support_lhw[i];
+                    if (isfinite(a_raw) && a_raw > 0.0f) {
+                        const float g_raw = chan[i];
+                        const float g = isfinite(g_raw) ? fminf(fmaxf(g_raw, -10.0f), 10.0f) : 0.0f;
+                        sum_ag += a_raw * exp2f(g * kInvSrgbGamma);
+                        sum_a += a_raw;
+                    }
+                }
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    sum_ag += __shfl_down_sync(0xffffffffu, sum_ag, off);
+                    sum_a += __shfl_down_sync(0xffffffffu, sum_a, off);
+                }
+                if ((tid & 31) == 0) {
+                    warp_red[tid >> 5] = sum_ag;
+                    warp_den[tid >> 5] = sum_a;
+                }
+                __syncthreads();
+                if (tid < 32) {
+                    float vag = (tid < (BLOCK_SIZE / 32)) ? warp_red[tid] : 0.0f;
+                    float va = (tid < (BLOCK_SIZE / 32)) ? warp_den[tid] : 0.0f;
+#pragma unroll
+                    for (int off = (BLOCK_SIZE / 64); off > 0; off >>= 1) {
+                        vag += __shfl_down_sync(0xffffffffu, vag, off);
+                        va += __shfl_down_sync(0xffffffffu, va, off);
+                    }
+                    if (tid == 0) {
+                        const float ratio = (va > 1.0e-12f && vag > 1.0e-12f && isfinite(vag) && isfinite(va))
+                                                ? (vag / va)
+                                                : 1.0f;
+                        s_coeff = fminf(fmaxf(2.2f * log2f(ratio), -10.0f), 10.0f);
+                    }
+                }
+                __syncthreads();
+                float delta = s_coeff;
 #pragma unroll
                 for (int it = 0; it < 3; ++it) {
                     float f_val = 0.0f;
@@ -2367,7 +2475,17 @@ namespace geosun::splat::training::kernels {
         const float* alpha_hw,
         const int L, const int H, const int W,
         const int h, const int w,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        const float* grad_output_chw,
+        const float* mask_f32_hw,
+        const unsigned char* mask_u8_hw,
+        const bool mask_segment_and_ignore,
+        const bool mask_ignore,
+        const float* prev_grid,
+        const float* prev_shared_offset,
+        const float* prev_guidance_hw,
+        const float* prev_gate_ptr,
+        const bool prev_linear_light) {
         assert(support_lhw != nullptr && rgb_chw != nullptr);
         assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
         stream = resolve_stream(stream);
@@ -2378,8 +2496,19 @@ namespace geosun::splat::training::kernels {
         const int sh = (h + step - 1) / step;
         const int total = sw * sh;
         const int blocks = (total + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        bilateral_grid_accumulate_cell_support_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
-            support_lhw, rgb_chw, guidance_hw, alpha_hw, L, H, W, h, w, step, sw, sh);
+        if (prev_linear_light) {
+            bilateral_grid_accumulate_cell_support_kernel<true><<<blocks, BLOCK_SIZE, 0, stream>>>(
+                support_lhw, rgb_chw, guidance_hw, alpha_hw, grad_output_chw,
+                mask_f32_hw, mask_u8_hw, mask_segment_and_ignore, mask_ignore,
+                prev_grid, prev_shared_offset, prev_guidance_hw, prev_gate_ptr,
+                L, H, W, h, w, step, sw, sh);
+        } else {
+            bilateral_grid_accumulate_cell_support_kernel<false><<<blocks, BLOCK_SIZE, 0, stream>>>(
+                support_lhw, rgb_chw, guidance_hw, alpha_hw, grad_output_chw,
+                mask_f32_hw, mask_u8_hw, mask_segment_and_ignore, mask_ignore,
+                prev_grid, prev_shared_offset, prev_guidance_hw, prev_gate_ptr,
+                L, H, W, h, w, step, sw, sh);
+        }
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.accumulate_cell_support");
     }
 

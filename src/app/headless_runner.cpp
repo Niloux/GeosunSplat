@@ -438,13 +438,24 @@ namespace geosun::splat::app {
                 std::shared_lock<std::shared_mutex> rlock(trainer->getRenderMutex());
                 trainer->flush_optimizer_lazy_steps();
                 std::shared_lock<std::shared_mutex> mlock(trainer->getModelAccessMutex());
-                cudaStreamSynchronize(trainer->trainingStream());
+                const cudaError_t sync_err = cudaStreamSynchronize(trainer->trainingStream());
+                if (sync_err != cudaSuccess) {
+                    const std::string err_msg = std::string("CUDA stream synchronize failed before checkpoint save: ") +
+                                                cudaGetErrorString(sync_err);
+                    LOG_ERROR("{}", err_msg);
+                    progress.emit({{"type", "failed"}, {"stage", "exporting"}, {"error", err_msg}});
+                    trainer->shutdown();
+                    static_cast<void>(trainer.release());
+                    teardown_and_exit(1);
+                }
 
                 std::ofstream ofs;
                 if (!geosun::splat::core::open_file_for_write(
                         tmp_ckpt, std::ios::out | std::ios::binary | std::ios::trunc, ofs)) {
-                    LOG_ERROR("Failed to open checkpoint file for writing: {}",
-                              geosun::splat::core::path_to_utf8(tmp_ckpt));
+                    const std::string err_msg = "Failed to open checkpoint file for writing: " +
+                                                geosun::splat::core::path_to_utf8(tmp_ckpt);
+                    LOG_ERROR("{}", err_msg);
+                    progress.emit({{"type", "failed"}, {"stage", "exporting"}, {"error", err_msg}});
                     trainer->shutdown();
                     static_cast<void>(trainer.release());
                     teardown_and_exit(1);
@@ -466,10 +477,12 @@ namespace geosun::splat::app {
                 ofs.close();
                 if (!ckpt_res || !ofs) {
                     geosun::splat::core::native_fs::remove(tmp_ckpt, ec);
-                    LOG_ERROR("Failed to serialize checkpoint '{}': {}",
-                              geosun::splat::core::path_to_utf8(dst_ckpt),
-                              ckpt_res ? std::string("stream write error")
-                                       : geosun::splat::format_for_developer(ckpt_res.error()));
+                    const std::string err_msg =
+                        "Failed to serialize checkpoint '" + geosun::splat::core::path_to_utf8(dst_ckpt) + "': " +
+                        (ckpt_res ? std::string("stream write error")
+                                  : geosun::splat::format_for_developer(ckpt_res.error()));
+                    LOG_ERROR("{}", err_msg);
+                    progress.emit({{"type", "failed"}, {"stage", "exporting"}, {"error", err_msg}});
                     trainer->shutdown();
                     static_cast<void>(trainer.release());
                     teardown_and_exit(1);
@@ -479,8 +492,11 @@ namespace geosun::splat::app {
             ec.clear();
             geosun::splat::core::native_fs::rename(tmp_ckpt, dst_ckpt, ec);
             if (ec) {
-                LOG_ERROR("Failed to finalize checkpoint '{}': {}",
-                          geosun::splat::core::path_to_utf8(dst_ckpt), ec.message());
+                const std::string err_msg =
+                    "Failed to finalize checkpoint '" + geosun::splat::core::path_to_utf8(dst_ckpt) + "': " +
+                    ec.message();
+                LOG_ERROR("{}", err_msg);
+                progress.emit({{"type", "failed"}, {"stage", "exporting"}, {"error", err_msg}});
                 trainer->shutdown();
                 static_cast<void>(trainer.release());
                 teardown_and_exit(1);

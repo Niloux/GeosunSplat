@@ -77,7 +77,8 @@ namespace geosun::splat::training {
                       geosun::splat::core::Tensor* obs_weight_out = nullptr,
                       const geosun::splat::core::Tensor* prev_ev_in = nullptr,
                       geosun::splat::core::Tensor* ev_out = nullptr,
-                      const geosun::splat::core::Tensor& alpha_hw = {});
+                      const geosun::splat::core::Tensor& alpha_hw = {},
+                      geosun::splat::core::Tensor* total_ev_out = nullptr);
         /// Forward pass that overwrites the contiguous rgb with its corrected colors.
         void apply_in_place(geosun::splat::core::Tensor& rgb, int image_idx,
                             const geosun::splat::core::Tensor& guidance = {});
@@ -140,7 +141,8 @@ namespace geosun::splat::training {
                                   geosun::splat::core::Tensor* obs_weight_out = nullptr,
                                   const geosun::splat::core::Tensor& bg_rgb = {},
                                   const geosun::splat::core::Tensor& alpha_hw = {},
-                                  geosun::splat::core::Tensor* fg_out = nullptr);
+                                  geosun::splat::core::Tensor* fg_out = nullptr,
+                                  geosun::splat::core::Tensor* total_ev_out = nullptr);
 
         /// Fused series-pair backward: recomputes intermediate in registers, accumulates both
         /// slice_grad_ buffers, and overwrites main_grad with the chained dL/drgb (merging
@@ -286,7 +288,8 @@ namespace geosun::splat::training {
                         geosun::splat::core::Tensor* obs_weight_out = nullptr,
                         const geosun::splat::core::Tensor* prev_ev_in = nullptr,
                         geosun::splat::core::Tensor* ev_out = nullptr,
-                        const geosun::splat::core::Tensor& alpha_hw = {});
+                        const geosun::splat::core::Tensor& alpha_hw = {},
+                        geosun::splat::core::Tensor* total_ev_out = nullptr);
         void backward_into(const geosun::splat::core::Tensor& rgb,
                            const geosun::splat::core::Tensor& grad_output,
                            geosun::splat::core::Tensor& grad_rgb,
@@ -341,7 +344,17 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor channel_mean_of_image(int image_idx);
         void project_image_with_old_mean(int image_idx, const geosun::splat::core::Tensor& mean_old);
         void accumulate_cell_support(const float* rgb_chw, const float* guidance_hw,
-                                     const float* alpha_hw, int h, int w, cudaStream_t stream);
+                                     const float* alpha_hw, int h, int w, cudaStream_t stream,
+                                     const float* grad_output_chw = nullptr,
+                                     const float* mask_f32_hw = nullptr,
+                                     const unsigned char* mask_u8_hw = nullptr,
+                                     bool mask_segment_and_ignore = false,
+                                     bool mask_ignore = false,
+                                     const float* prev_grid = nullptr,
+                                     const float* prev_shared_offset = nullptr,
+                                     const float* prev_guidance_hw = nullptr,
+                                     const float* prev_gate_ptr = nullptr,
+                                     bool prev_linear_light = false);
 
         // Per-image grids [N, C, L, H, W] (float32) and 8-bit joint-quantized Adam moments
         // (packed_moments_: [N, slice_elems * 2] uint8, moment_bounds_: [N, ceil(slice_elems/32), 4] float32)

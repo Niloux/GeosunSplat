@@ -884,6 +884,42 @@ namespace {
             // Thin-structure pixel (3, 2) is protected (exact 0)!
             EXPECT_FLOAT_EQ(lv[2 * kW + 3], 0.0f);
             EXPECT_FLOAT_EQ(wv[2 * kW + 3], 0.0f);
+
+            // 5) Outside-CropBox camera regressions:
+            //    (a) launch_roi_weight_map without surface_depth keeps 128 Sky rays through the
+            //        CropBox at 1.0 (full sky opacity penalty) while still pinning 176 Exterior to outside_weight.
+            //    (b) launch_build_free_space_map does not emit [0, t_exit] free-space clearing when
+            //        camera lies outside the CropBox (t_enter > 0).
+            ExteriorFreeSpaceConfig ext_outside = ext;
+            ext_outside.crop_min[2] = 5.0f;
+            ext_outside.crop_max[2] = 15.0f;
+            launch_build_free_space_map(
+                /*target_depth=*/nullptr, kW, kH, 1.0f, 0.0f, kWeight,
+                fs_lim.ptr<float>(), fs_wt.ptr<float>(), nullptr, pix_w.ptr<float>(), nullptr, &ext_outside);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto lv_out = fs_lim.cpu().to_vector();
+            EXPECT_FLOAT_EQ(lv_out[2 * kW + 2], 0.0f)
+                << "Outside-CropBox camera (t_enter > 0) must not emit [0, t_exit] exterior free-space";
+
+            auto cam_roi = make_pinhole_camera(4, 1, 8.0f);
+            cam_roi.sync_pose_to_stream(nullptr);
+            const auto mask_roi = tensor_from_u8({176u, 192u, 255u, 128u}, {1, 4});
+            Tensor roi_outside = Tensor::empty({1, 4}, Device::CUDA, DataType::Float32);
+            launch_roi_weight_map(
+                cam_roi.world_view_transform_ptr(), cam_roi.cam_position_ptr(),
+                8.0f, 8.0f, 2.0f, 0.5f, 4, 1,
+                glm::mat4(1.0f), glm::vec3(-10.0f, -10.0f, 5.0f), glm::vec3(10.0f, 10.0f, 15.0f),
+                /*inverse=*/false, /*outside_weight=*/0.05f,
+                nullptr, /*surface_depth=*/nullptr, /*surface_alpha=*/nullptr,
+                roi_outside.ptr<float>(), nullptr,
+                /*keep_unrendered_in_roi=*/true,
+                mask_roi.ptr<uint8_t>(), nullptr, /*solid_mask_is_band=*/true);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto ro = roi_outside.cpu().to_vector();
+            EXPECT_NEAR(ro[0], 0.05f, 1.0e-5f) << "176 Exterior stays pinned outside ROI for outside-box camera";
+            EXPECT_NEAR(ro[1], 1.00f, 1.0e-5f);
+            EXPECT_NEAR(ro[2], 1.00f, 1.0e-5f);
+            EXPECT_NEAR(ro[3], 1.00f, 1.0e-5f) << "128 Sky ray through CropBox must keep 1.0 opacity weight";
         }
     }
 

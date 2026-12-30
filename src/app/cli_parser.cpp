@@ -1390,7 +1390,7 @@ namespace geosun::splat::app {
                 {"skip-export-on-cancel"});
             ::args::Flag save_checkpoint_flag(
                 output_dev_group, "save_checkpoint",
-                "Write final checkpoint.resume to output directory upon completion",
+                "Write final checkpoint.resume to output directory upon headless training completion",
                 {"save-checkpoint"});
 
             // =========================================================================

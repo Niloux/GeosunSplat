@@ -836,6 +836,7 @@ namespace geosun::splat::training {
         core::Tensor scene_lit_buf_;
         core::Tensor corrected_image_buf_;
         core::Tensor obs_weight_map_;
+        core::Tensor total_ev_map_;
         core::Tensor splat_obs_weight_map_;
         core::Tensor grad_scene_total_buf_;
         core::Tensor raw_grad_buf_;

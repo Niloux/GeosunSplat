@@ -20,6 +20,7 @@
 #include "core/tensor/internal/memory_pool.hpp"
 #include "training/components/background_sh.hpp"
 #include "training/components/calibration_correction.hpp"
+#include "training/kernels/mask_preprocess.hpp"
 #include "training/las_prior_sidecar.hpp"
 #include "training/metrics/flip.cuh"
 #include "training/metrics/metrics.hpp"
@@ -149,14 +150,15 @@ namespace geosun::splat::gui {
                     mask_vals.assign(m_cpu.ptr<float>(), m_cpu.ptr<float>() + n);
                     m_ptr = mask_vals.data();
                 }
-                const float thresh = cap.mask_three_band ? 0.45f : 0.5f;
+                const float thresh =
+                    cap.mask_three_band ? geosun::splat::training::kernels::kMaskInBoxKeepMin : 0.5f;
                 std::vector<float> samples;
                 samples.reserve(std::min<size_t>(n, 65536));
                 const size_t stride = std::max<size_t>(1, n / 65536);
                 double sum = 0.0;
                 size_t count = 0;
                 for (size_t i = 0; i < n; ++i) {
-                    if (m_ptr && m_ptr[i] < thresh)
+                    if (m_ptr && (cap.mask_three_band ? (m_ptr[i] <= thresh) : (m_ptr[i] < thresh)))
                         continue;
                     const float v = e_ptr[i];
                     if (!std::isfinite(v))
@@ -1599,8 +1601,10 @@ namespace geosun::splat::gui {
 
                 geosun::splat::core::Tensor valid_mask;
                 if (active_mask.is_valid()) {
-                    const float thresh = out.mask_three_band ? 0.45f : 0.5f;
-                    auto cand = (active_mask >= thresh).to(geosun::splat::core::DataType::Float32);
+                    auto cand = out.mask_three_band
+                                    ? (active_mask > geosun::splat::training::kernels::kMaskInBoxKeepMin)
+                                          .to(geosun::splat::core::DataType::Float32)
+                                    : (active_mask >= 0.5f).to(geosun::splat::core::DataType::Float32);
                     const float valid_px = cand.sum().item<float>();
                     if (valid_px > 1.0f) {
                         valid_mask = cand;

@@ -201,7 +201,8 @@ namespace geosun::splat::training::kernels {
         float* obs_weight_out,
         const float* prev_ev_hw,
         float* ev_out_hw,
-        const float* __restrict__ alpha_hw) {
+        const float* __restrict__ alpha_hw,
+        float* total_ev_out_hw) {
         __shared__ float s_off[9];
         __shared__ float s_gate;
         __shared__ float s_ppisp_ev;
@@ -275,10 +276,15 @@ namespace geosun::splat::training::kernels {
         }
 
         const float eff_ev = ppisp_exposure_value(sampled[0]);
-        if (obs_weight_out != nullptr) {
+        if (obs_weight_out != nullptr || total_ev_out_hw != nullptr) {
             const float prev_ev = (prev_ev_hw != nullptr && isfinite(prev_ev_hw[idx])) ? prev_ev_hw[idx] : 0.0f;
             const float total_ev = eff_ev + prev_ev + s_ppisp_ev;
-            obs_weight_out[idx] = compute_radiometric_obs_weight(total_ev);
+            if (obs_weight_out != nullptr) {
+                obs_weight_out[idx] = compute_radiometric_obs_weight(total_ev);
+            }
+            if (total_ev_out_hw != nullptr) {
+                total_ev_out_hw[idx] = total_ev;
+            }
         }
         if (ev_out_hw != nullptr) {
             ev_out_hw[idx] = eff_ev;
@@ -307,7 +313,8 @@ namespace geosun::splat::training::kernels {
         const float* prev_ev_hw,
         float* ev_out_hw,
         bool linear_light,
-        const float* alpha_hw) {
+        const float* alpha_hw,
+        float* total_ev_out_hw) {
         assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
         stream = resolve_stream(stream);
 
@@ -315,11 +322,11 @@ namespace geosun::splat::training::kernels {
         if (linear_light) {
             bilateral_grid_slice_forward_exposure_chroma_chw_kernel<true><<<blocks, BLOCK_SIZE, 0, stream>>>(
                 grid, rgb, output, L, H, W, h, w, shared_offset, guidance_map,
-                gate_ptr, ppisp_ev_ptr, obs_weight_out, prev_ev_hw, ev_out_hw, alpha_hw);
+                gate_ptr, ppisp_ev_ptr, obs_weight_out, prev_ev_hw, ev_out_hw, alpha_hw, total_ev_out_hw);
         } else {
             bilateral_grid_slice_forward_exposure_chroma_chw_kernel<false><<<blocks, BLOCK_SIZE, 0, stream>>>(
                 grid, rgb, output, L, H, W, h, w, shared_offset, guidance_map,
-                gate_ptr, ppisp_ev_ptr, obs_weight_out, prev_ev_hw, ev_out_hw, alpha_hw);
+                gate_ptr, ppisp_ev_ptr, obs_weight_out, prev_ev_hw, ev_out_hw, alpha_hw, total_ev_out_hw);
         }
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_forward_exposure_chroma_chw");
     }
@@ -344,7 +351,8 @@ namespace geosun::splat::training::kernels {
         float* __restrict__ obs_weight_out,
         const float* __restrict__ bg_chw,
         const float* __restrict__ alpha_hw,
-        float* __restrict__ fg_out_chw) {
+        float* __restrict__ fg_out_chw,
+        float* __restrict__ total_ev_out_hw) {
         __shared__ float s_off1[9];
         __shared__ float s_off2[9];
         __shared__ float s_gate1;
@@ -456,9 +464,14 @@ namespace geosun::splat::training::kernels {
         const float fz2 = z2f - z20;
 
         sample_exposure_chroma_grid(grid2, L, H, W, x0, y0, z20, x1, y1, z21, fx, fy, fz2, s_off2, sampled);
-        if (obs_weight_out != nullptr) {
+        if (obs_weight_out != nullptr || total_ev_out_hw != nullptr) {
             const float total_ev = ev1 + ppisp_exposure_value(sampled[0]) + s_ppisp_ev;
-            obs_weight_out[idx] = compute_radiometric_obs_weight(total_ev);
+            if (obs_weight_out != nullptr) {
+                obs_weight_out[idx] = compute_radiometric_obs_weight(total_ev);
+            }
+            if (total_ev_out_hw != nullptr) {
+                total_ev_out_hw[idx] = total_ev;
+            }
         }
         float out_r, out_g, out_b;
         apply_sampled_exposure_chroma<kLinearLight>(m1r, m1g, m1b, sampled, out_r, out_g, out_b);
@@ -527,7 +540,8 @@ namespace geosun::splat::training::kernels {
         const float* bg_chw,
         const float* alpha_hw,
         float* fg_out_chw,
-        bool linear_light) {
+        bool linear_light,
+        float* total_ev_out_hw) {
         LFS_ASSERT_MSG(L > 0 && H > 0 && W > 0 && h > 0 && w > 0,
                        "launch_bilateral_grid_slice_forward_exposure_chroma_chw_pair: dimensions must be positive");
         LFS_ASSERT_MSG(bg_chw == nullptr || alpha_hw != nullptr,
@@ -545,7 +559,7 @@ namespace geosun::splat::training::kernels {
                     rgb, output, L, H, W, h, w,
                     glare_grid, glare_H, glare_W,
                     gate1_ptr, ppisp_ev_ptr, obs_weight_out,
-                    bg_chw, alpha_hw, fg_out_chw);
+                    bg_chw, alpha_hw, fg_out_chw, total_ev_out_hw);
             } else {
                 bilateral_grid_slice_forward_exposure_chroma_chw_pair_kernel<true, false><<<blocks, BLOCK_SIZE, 0, stream>>>(
                     grid1, shared_offset1, guidance_map1,
@@ -553,7 +567,7 @@ namespace geosun::splat::training::kernels {
                     rgb, output, L, H, W, h, w,
                     glare_grid, glare_H, glare_W,
                     gate1_ptr, ppisp_ev_ptr, obs_weight_out,
-                    bg_chw, alpha_hw, fg_out_chw);
+                    bg_chw, alpha_hw, fg_out_chw, total_ev_out_hw);
             }
         } else {
             if (linear_light) {
@@ -563,7 +577,7 @@ namespace geosun::splat::training::kernels {
                     rgb, output, L, H, W, h, w,
                     glare_grid, glare_H, glare_W,
                     gate1_ptr, ppisp_ev_ptr, obs_weight_out,
-                    nullptr, alpha_hw, nullptr);
+                    nullptr, alpha_hw, nullptr, total_ev_out_hw);
             } else {
                 bilateral_grid_slice_forward_exposure_chroma_chw_pair_kernel<false, false><<<blocks, BLOCK_SIZE, 0, stream>>>(
                     grid1, shared_offset1, guidance_map1,
@@ -571,7 +585,7 @@ namespace geosun::splat::training::kernels {
                     rgb, output, L, H, W, h, w,
                     glare_grid, glare_H, glare_W,
                     gate1_ptr, ppisp_ev_ptr, obs_weight_out,
-                    nullptr, alpha_hw, nullptr);
+                    nullptr, alpha_hw, nullptr, total_ev_out_hw);
             }
         }
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_forward_exposure_chroma_chw_pair");
@@ -1028,16 +1042,22 @@ namespace geosun::splat::training::kernels {
     __global__ void fill_obs_weight_from_ppisp_ev_kernel(
         const float* __restrict__ ppisp_ev_ptr,
         float* __restrict__ obs_weight_out,
+        float* __restrict__ total_ev_out,
         const int hw) {
         __shared__ float s_weight;
+        __shared__ float s_ev;
         if (threadIdx.x == 0) {
             const float pev = ppisp_ev_ptr ? ppisp_exposure_value(*ppisp_ev_ptr) : 0.0f;
+            s_ev = pev;
             s_weight = compute_radiometric_obs_weight(pev);
         }
         __syncthreads();
         const int idx = blockIdx.x * blockDim.x + threadIdx.x;
         if (idx < hw) {
             obs_weight_out[idx] = s_weight;
+            if (total_ev_out != nullptr) {
+                total_ev_out[idx] = s_ev;
+            }
         }
     }
 
@@ -1045,13 +1065,14 @@ namespace geosun::splat::training::kernels {
         const float* ppisp_ev_ptr,
         float* obs_weight_out,
         const int h, const int w,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        float* total_ev_out) {
         assert(h > 0 && w > 0 && obs_weight_out != nullptr);
         stream = resolve_stream(stream);
         const int hw = h * w;
         const int blocks = (hw + BLOCK_SIZE - 1) / BLOCK_SIZE;
         fill_obs_weight_from_ppisp_ev_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
-            ppisp_ev_ptr, obs_weight_out, hw);
+            ppisp_ev_ptr, obs_weight_out, total_ev_out, hw);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.fill_obs_weight_from_ppisp_ev");
     }
 
@@ -1061,6 +1082,7 @@ namespace geosun::splat::training::kernels {
         const float* __restrict__ target_f32_chw,
         const uint8_t* __restrict__ target_u8_chw,
         const float* __restrict__ raw_rgb_chw,
+        const float* __restrict__ total_ev_hw,
         float* __restrict__ splat_obs_weight_out,
         const int hw) {
         constexpr float kDarkNoiseFloor8Bit = 6.0f / 255.0f;
@@ -1072,7 +1094,7 @@ namespace geosun::splat::training::kernels {
         const float w_gain = isfinite(w_raw) ? fminf(1.0f, fmaxf(0.0f, w_raw)) : 1.0f;
         if (corrected_rgb_chw == nullptr ||
             (target_f32_chw == nullptr && target_u8_chw == nullptr) ||
-            (raw_rgb_chw == nullptr && w_gain >= 0.9999f)) {
+            (raw_rgb_chw == nullptr && total_ev_hw == nullptr && w_gain >= 0.9999f)) {
             splat_obs_weight_out[idx] = w_gain;
             return;
         }
@@ -1096,7 +1118,31 @@ namespace geosun::splat::training::kernels {
             return;
         }
 
-        if (raw_rgb_chw != nullptr) {
+        if (total_ev_hw != nullptr) {
+            const float tev = total_ev_hw[idx];
+            if (isfinite(tev)) {
+                if (tev > 0.0f) {
+                    // Explicit positive-EV gain boost regime: w_gain is an upper Jacobian-gain cap
+                    // (never lifted back to 1.0 even on dark/hole y_raw==0 or soft-knee y_raw>=1
+                    // pixels), and upward pull toward right-censored highlights (t_max > 0.92) is
+                    // attenuated smoothly by the known EV boost factor 2^(tev / 2.2).
+                    float w_out = w_gain;
+                    const float y_corr = fmaxf(0.0f, 0.2126f * cr + 0.7152f * cg + 0.0722f * cb);
+                    const float y_gt = fmaxf(0.0f, 0.2126f * tr + 0.7152f * tg + 0.0722f * tb);
+                    const float t_max = fmaxf(tr, fmaxf(tg, tb));
+                    if (t_max > 0.92f && y_corr < y_gt) {
+                        const float boost_ratio = exp2f(tev * (1.0f / 2.2f));
+                        const float boost_u = fminf(1.0f, fmaxf(0.0f, (boost_ratio - 1.25f) * 0.80f));
+                        const float clip_u = fminf(1.0f, fmaxf(0.0f, (t_max - 0.92f) * (1.0f / 0.06f)));
+                        w_out *= (1.0f - 0.92f * clip_u * boost_u);
+                    }
+                    splat_obs_weight_out[idx] = w_out;
+                    return;
+                }
+                // Explicit non-positive EV regime: skip y_corr > y_raw heuristic so additive
+                // CameraVeilingGlare cannot block negative-EV macroscopic floater carving.
+            }
+        } else if (raw_rgb_chw != nullptr) {
             const float rr = raw_rgb_chw[0 * hw + idx];
             const float rg = raw_rgb_chw[1 * hw + idx];
             const float rb = raw_rgb_chw[2 * hw + idx];
@@ -1104,10 +1150,6 @@ namespace geosun::splat::training::kernels {
                 const float y_raw = fmaxf(0.0f, 0.2126f * rr + 0.7152f * rg + 0.0722f * rb);
                 const float y_corr = fmaxf(0.0f, 0.2126f * cr + 0.7152f * cg + 0.0722f * cb);
                 if (y_corr > y_raw + 1.0e-4f) {
-                    // Positive-EV gain boost regime: w_gain is an upper Jacobian-gain cap (never
-                    // lifted back to 1.0 by residual), and upward pull toward right-censored
-                    // sensor-clipped highlights (max_c(gt) > 0.92) is suppressed so channel-asymmetric
-                    // soft-knee saturation cannot inject complementary cyan halos into 3D splats.
                     float w_out = w_gain;
                     const float y_gt = fmaxf(0.0f, 0.2126f * tr + 0.7152f * tg + 0.0722f * tb);
                     const float t_max = fmaxf(tr, fmaxf(tg, tb));
@@ -1154,14 +1196,15 @@ namespace geosun::splat::training::kernels {
         const int h,
         const int w,
         cudaStream_t stream,
-        const float* raw_rgb_chw) {
+        const float* raw_rgb_chw,
+        const float* total_ev_hw) {
         assert(h > 0 && w > 0 && obs_weight_hw != nullptr && splat_obs_weight_out != nullptr);
         stream = resolve_stream(stream);
         const int hw = h * w;
         const int blocks = (hw + BLOCK_SIZE - 1) / BLOCK_SIZE;
         build_residual_snr_splat_obs_weight_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
             obs_weight_hw, corrected_rgb_chw, target_f32_chw, target_u8_chw, raw_rgb_chw,
-            splat_obs_weight_out, hw);
+            total_ev_hw, splat_obs_weight_out, hw);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.build_residual_snr_splat_obs_weight");
     }
 

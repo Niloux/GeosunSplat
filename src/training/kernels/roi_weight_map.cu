@@ -197,19 +197,29 @@ namespace geosun::splat::training::kernels {
                     m00 * camera_direction.x + m01 * camera_direction.y + m02 * camera_direction.z,
                     m10 * camera_direction.x + m11 * camera_direction.y + m12 * camera_direction.z,
                     m20 * camera_direction.x + m21 * camera_direction.y + m22 * camera_direction.z);
-                const bool authored_outside_roi =
-                    !inverse && solid_mask_is_band &&
-                    ((unrendered_solid_f32 != nullptr && unrendered_solid_f32[idx] <= kMaskInBoxKeepMin) ||
-                     (unrendered_solid_u8 != nullptr && unrendered_solid_u8[idx] <= kMaskInBoxKeepByteMin));
+                const bool has_surface_roi = (surface_depth != nullptr && surface_alpha != nullptr);
+                bool authored_outside_roi = false;
+                if (!inverse && solid_mask_is_band) {
+                    if (unrendered_solid_f32 != nullptr) {
+                        const float mv = unrendered_solid_f32[idx];
+                        // For inside-box dynamic surface ROI (opacity_roi_weight does not inherit
+                        // roi_weight), pin 0/128/176 outside ROI so inflated splats cannot flip them
+                        // back to 1.0x. For outside-box ray ROI (where opacity_roi_weight = roi_weight),
+                        // pin only 176 Exterior so 128 Sky rays through the box keep full sky penalty.
+                        authored_outside_roi = has_surface_roi
+                                                   ? (mv <= kMaskInBoxKeepMin)
+                                                   : (mv > kMaskKeepMin && mv <= kMaskInBoxKeepMin);
+                    } else if (unrendered_solid_u8 != nullptr) {
+                        const uint8_t mb = unrendered_solid_u8[idx];
+                        authored_outside_roi = has_surface_roi
+                                                   ? (mb <= kMaskInBoxKeepByteMin)
+                                                   : (mb > kMaskKeepByteMin && mb <= kMaskInBoxKeepByteMin);
+                    }
+                }
                 bool in_roi;
                 if (authored_outside_roi) {
-                    // Authored exterior-transition (176), sky (128), and ignore (0) rays must stay
-                    // pinned outside the ROI even when an inflated in-box splat renders alpha >= 0.5
-                    // in front of them; otherwise dynamic surface_depth/alpha ROI flipping rewards
-                    // foreground branches/ridges for expanding into 6 m dark saucers over exterior
-                    // unseeded buildings.
                     in_roi = false;
-                } else if (surface_depth && surface_alpha) {
+                } else if (has_surface_roi) {
                     // Mostly background colour: no surface, so nothing in the box is seen here.
                     // When keep_unrendered_in_roi is set (semantic sky mask active), unrendered holes
                     // keep full ROI weight while solid outside surfaces are damped.

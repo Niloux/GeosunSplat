@@ -7,7 +7,6 @@
 #include "depth_loss.hpp"
 #include "mask_preprocess.hpp"
 #include "training/core/warp_reduce.cuh"
-#include "mask_preprocess.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1453,7 +1452,10 @@ namespace geosun::splat::training::kernels {
                 if (t_exit < t_enter)
                     return 0.0f;
             }
-            return (t_exit > 0.0f && isfinite(t_exit)) ? t_exit : 0.0f;
+            // Only emit [0, t_exit - margin] free-space clearing when the camera itself lies inside
+            // or on the CropBox (t_enter <= 0); an outside-CropBox camera (t_enter > 0) would
+            // otherwise clear legitimate exterior space [0, t_enter] in front of the box.
+            return (t_enter <= 0.0f && t_exit > 0.0f && isfinite(t_exit)) ? t_exit : 0.0f;
         }
 
         template <bool Weighted, bool HasRayGrid, bool HasExterior>

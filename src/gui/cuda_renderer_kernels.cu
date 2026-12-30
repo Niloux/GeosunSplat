@@ -63,6 +63,13 @@ namespace geosun::splat::gui::cuda_kernels {
                 255);
         }
 
+        // 5-band semantic mask thresholds matching training::kernels::mask_preprocess.hpp:
+        //   0 (Ignore) < 127.5/255 <= 128 (Sky) <= 160.5/255 < 176 (Exterior) <= 184.5/255 < 192 (Transition) <= 224.5/255 < 255 (Solid)
+        constexpr float kGuiMaskSegmentMin = 127.5f / 255.0f;
+        constexpr float kGuiMaskKeepMin = 160.5f / 255.0f;
+        constexpr float kGuiMaskInBoxKeepMin = 184.5f / 255.0f;
+        constexpr float kGuiMaskSolidMin = 224.5f / 255.0f;
+
         __device__ __forceinline__ bool apply_mask_overlay_rgb(
             float& r, float& g, float& b,
             const float* __restrict__ mask_hw,
@@ -71,16 +78,18 @@ namespace geosun::splat::gui::cuda_kernels {
             const bool three_band) {
             if (mask_hw && mask_show_mode != 1) {
                 const float m = mask_hw[idx];
-                const bool ignored = three_band ? (m < 0.45f) : (m < 0.5f);
+                const bool is_exterior = three_band && (m > kGuiMaskKeepMin && m <= kGuiMaskInBoxKeepMin);
+                const bool ignored = three_band ? (m < kGuiMaskSegmentMin || is_exterior) : (m < 0.5f);
                 if (ignored) {
                     if (mask_show_mode == 2) {
                         return true;
                     }
-                    // Dim ignored region cleanly without harsh tinting.
-                    r = r * 0.28f + 0.08f;
-                    g *= 0.25f;
+                    // Dim ignored (0) and exterior (176) regions cleanly without harsh tinting.
+                    r = r * 0.28f + (is_exterior ? 0.06f : 0.08f);
+                    g = g * 0.25f + (is_exterior ? 0.04f : 0.0f);
                     b *= 0.25f;
-                } else if (three_band && m < 0.98f && mask_show_mode == 0) {
+                } else if (three_band && m <= kGuiMaskKeepMin && mask_show_mode == 0) {
+                    // Subtle sky-blue hint on 128 Sky; keep 192/255 in-box foreground untinted.
                     r *= 0.92f;
                     g *= 0.96f;
                     b = fminf(1.0f, b * 0.95f + 0.05f);
@@ -418,16 +427,26 @@ namespace geosun::splat::gui::cuda_kernels {
             float b = gt_chw ? gt_chw[2 * hw + idx] : m;
 
             if (three_band) {
-                if (m < 0.45f) {
-                    // Ignore band -> red tint
+                if (m < kGuiMaskSegmentMin) {
+                    // 0 Ignore band -> red tint
                     r = r * 0.45f + 0.55f;
                     g = g * 0.45f + 0.12f;
                     b = b * 0.45f + 0.12f;
-                } else if (m < 0.98f) {
-                    // Segment / sky band -> sky-blue tint
+                } else if (m <= kGuiMaskKeepMin) {
+                    // 128 Sky band -> sky-blue tint
                     r = r * 0.45f + 0.12f;
                     g = g * 0.45f + 0.38f;
                     b = b * 0.45f + 0.55f;
+                } else if (m <= kGuiMaskInBoxKeepMin) {
+                    // 176 Exterior Transition band -> amber tint
+                    r = r * 0.45f + 0.52f;
+                    g = g * 0.45f + 0.36f;
+                    b = b * 0.45f + 0.10f;
+                } else if (m <= kGuiMaskSolidMin) {
+                    // 192 In-Box Transition band -> subtle teal tint
+                    r = r * 0.72f + 0.06f;
+                    g = g * 0.72f + 0.22f;
+                    b = b * 0.72f + 0.20f;
                 }
             } else if (m < 0.5f) {
                 // Masked out -> red tint

@@ -407,18 +407,6 @@ namespace geosun::splat::training::kernels {
                 ++thread_sky_px;
                 if (!(sky_photo_weight > 0.0f) || (gt_image_f32 == nullptr && gt_image_u8 == nullptr))
                     continue;
-                bool right_censored = false;
-                if (check_censored) {
-                    if (raw_photo_u8 != nullptr) {
-                        const uint8_t mr = max(raw_photo_u8[idx],
-                                               max(raw_photo_u8[n + idx], raw_photo_u8[2 * n + idx]));
-                        right_censored = (mr >= 245u);
-                    } else {
-                        const float mr = fmaxf(raw_photo_f32[idx],
-                                               fmaxf(raw_photo_f32[n + idx], raw_photo_f32[2 * n + idx]));
-                        right_censored = (mr >= 0.96f);
-                    }
-                }
                 CubemapBilinearSample cube_sample{};
                 if (use_cube)
                     cube_sample = cubemap_bilinear_sample(world_dir, cubemap_res);
@@ -426,6 +414,17 @@ namespace geosun::splat::training::kernels {
 #pragma unroll
                 for (int c = 0; c < 3; ++c) {
                     const size_t at = static_cast<size_t>(c) * n + idx;
+                    // Per-channel Tobit right-censoring under positive PPISP exposure boost (ev > 0):
+                    // only silence downward pull on channels actually saturated at ~255, preserving
+                    // full color supervision on unclipped channels (e.g. R/G on bright blue sky).
+                    bool right_censored_c = false;
+                    if (check_censored) {
+                        if (raw_photo_u8 != nullptr) {
+                            right_censored_c = (raw_photo_u8[at] >= 240u);
+                        } else {
+                            right_censored_c = (raw_photo_f32[at] >= 0.94f);
+                        }
+                    }
                     float raw_c = sky_channel<Degree>(shared_coeffs, basis, c);
                     if (use_cube)
                         raw_c += eval_cubemap_sample_channel(cubemap, cube_sample, c);
@@ -433,10 +432,7 @@ namespace geosun::splat::training::kernels {
                     const float target_c = gt_image_f32 != nullptr
                                                ? gt_image_f32[at]
                                                : static_cast<float>(gt_image_u8[at]) * (1.0f / 255.0f);
-                    // One-sided Tobit censored likelihood on sensor-clipped sky pixels under positive
-                    // PPISP exposure boost (ev > 0): saturation at ~255 only provides a lower bound
-                    // I_sky >= target_c, so never pull an already-bright skybox downward.
-                    const float diff = (right_censored && pred_c > target_c) ? 0.0f : (pred_c - target_c);
+                    const float diff = (right_censored_c && pred_c > target_c) ? 0.0f : (pred_c - target_c);
                     const float huber = fabsf(diff) <= 0.05f ? (diff * 20.0f) : (diff > 0.0f ? 1.0f : -1.0f);
                     const float photo_g = huber * sky_scale;
                     g[c] = (raw_c > 0.0f || (allow_negative_recovery && photo_g < 0.0f)) ? photo_g : 0.0f;

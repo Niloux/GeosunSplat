@@ -5566,3 +5566,169 @@ TEST(Phase1PhotometricTest, RightCensoredClippedSunlitSkyPreservesNeutralSkyboxW
     EXPECT_LT(g_dark[0], -1.0e-3f);
     EXPECT_NEAR(g_dark[0], g_dark[2], 1.0e-5f);
 }
+
+TEST(Phase1PhotometricTest, ReviewFixesFrozenPpispSoftKneeExplicitEvSignChromaticSkyAndMaskedZeroDc) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+    using namespace geosun::splat::training::kernels;
+
+    // 1) Frozen-PPISP highlight backward with clamp_without_crf=true matches exact finite differences
+    //    of sRGB(soft_knee_linear(x)) at x = 2.0..5.0 (preventing 40x-250x gradient blow-up).
+    {
+        PPISPConfig pcfg{};
+        pcfg.linear_light = true;
+        PPISP ppisp(100, pcfg);
+        ppisp.register_frame(0, 0);
+        ppisp.finalize();
+        // High radiance values well above soft-knee threshold (0.83 linear -> ~0.92 sRGB).
+        const Tensor rgb = Tensor::from_vector(
+            {1.5f, 2.0f, 3.0f, 5.0f,
+             1.5f, 2.0f, 3.0f, 5.0f,
+             1.5f, 2.0f, 3.0f, 5.0f},
+            {3, 2, 2}, Device::CUDA);
+        Tensor grad = Tensor::ones({3, 2, 2}, Device::CUDA);
+        ppisp.backward_rgb_only_in_place(rgb, grad, 0, 0, /*clamp_without_crf=*/true);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto gv = grad.cpu().to_vector();
+
+        constexpr float eps = 1.0e-3f;
+        const Tensor rgb_p = rgb + eps;
+        const Tensor rgb_m = rgb - eps;
+        Tensor out_p, out_m;
+        ppisp.apply_to(rgb_p, out_p, 0, 0, {}, /*clamp_without_crf=*/true);
+        ppisp.apply_to(rgb_m, out_m, 0, 0, {}, /*clamp_without_crf=*/true);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto vp = out_p.cpu().to_vector();
+        const auto vm = out_m.cpu().to_vector();
+        for (size_t i = 0; i < gv.size(); ++i) {
+            const float fd = (vp[i] - vm[i]) / (2.0f * eps);
+            EXPECT_NEAR(gv[i], fd, std::max(1.0e-4f, 0.02f * std::fabs(fd))) << "idx=" << i;
+        }
+        // Also verify PPISP::serialize_inference / deserialize_inference preserves linear_light.
+        std::stringstream ss;
+        ppisp.serialize_inference(ss);
+        PPISP loaded(100, PPISPConfig{.linear_light = false});
+        loaded.deserialize_inference(ss);
+        EXPECT_TRUE(loaded.get_config().linear_light);
+    }
+
+    // 2) Explicit total_ev_hw in build_residual_snr_splat_obs_weight eliminates y_corr > y_raw
+    //    misclassifications on +4 EV dark holes (y_raw=0), +4 EV soft-kneed bright splats (y_raw>=1),
+    //    and -3.5 EV dark pockets lifted by additive CameraVeilingGlare (y_corr > y_raw).
+    {
+        const float w4 = std::exp2(-(4.0f - 1.25f));
+        const Tensor w_gain = Tensor::from_vector({w4, w4, 0.01f, 0.01f}, {2, 2}, Device::CUDA);
+        const Tensor total_ev = Tensor::from_vector({4.0f, 4.0f, -3.5f, -3.5f}, {2, 2}, Device::CUDA);
+        // px 0: +4 EV dark hole (raw=0, corr=0, gt=0.40) -> MUST stay capped at w4 (not lifted to ~0.95)!
+        // px 1: +4 EV bright splat (raw=1.40, soft-knee corr=0.95 < raw, gt=0.99) -> MUST stay capped & damped!
+        // px 2: -3.5 EV dark pocket + veiling glare lifting corr=0.14 > raw=0.10, gt=0.01 -> MUST carve (>0.70)!
+        // px 3: -3.5 EV dark pocket within noise floor (corr=0.015, gt=0.010) -> stays 0.01!
+        const Tensor raw = Tensor::from_vector(
+            {0.00f, 1.40f, 0.10f, 0.10f,
+             0.00f, 1.40f, 0.10f, 0.10f,
+             0.00f, 1.40f, 0.10f, 0.10f},
+            {3, 2, 2}, Device::CUDA);
+        const Tensor corr = Tensor::from_vector(
+            {0.00f, 0.95f, 0.14f, 0.015f,
+             0.00f, 0.95f, 0.14f, 0.015f,
+             0.00f, 0.95f, 0.14f, 0.015f},
+            {3, 2, 2}, Device::CUDA);
+        const Tensor gt = Tensor::from_vector(
+            {0.40f, 0.99f, 0.01f, 0.010f,
+             0.40f, 0.99f, 0.01f, 0.010f,
+             0.40f, 0.99f, 0.01f, 0.010f},
+            {3, 2, 2}, Device::CUDA);
+        Tensor w_splat = Tensor::empty({2, 2}, Device::CUDA, DataType::Float32);
+        launch_build_residual_snr_splat_obs_weight(
+            w_gain.ptr<float>(), corr.ptr<float>(), gt.ptr<float>(), nullptr,
+            w_splat.ptr<float>(), 2, 2, nullptr, raw.ptr<float>(), total_ev.ptr<float>());
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto wv = w_splat.cpu().to_vector();
+        EXPECT_NEAR(wv[0], w4, 1.0e-5f) << "+4 EV dark hole must stay Jacobian-capped";
+        EXPECT_LT(wv[1], 0.03f) << "+4 EV bright splat under clipped gt must stay highlight-damped";
+        EXPECT_GT(wv[2], 0.70f) << "-3.5 EV dark pocket with veiling glare must still carve macro floater";
+        EXPECT_NEAR(wv[3], 0.01f, 1.0e-6f);
+    }
+
+    // 3) Chromatic bright blue sky (130, 190, 254): PPISP::invert_to preserves blue hue (not whitewashed)
+    //    and BackgroundSH per-channel Tobit still pulls unclipped R/G downward while silencing clipped B!
+    {
+        constexpr int kH = 16, kW = 16;
+        constexpr size_t kPix = static_cast<size_t>(kH * kW);
+        PPISPConfig pcfg{};
+        pcfg.linear_light = true;
+        pcfg.direct_frame_lr = true;
+        PPISP ppisp(100, pcfg);
+        ppisp.register_frame(0, 0);
+        ppisp.finalize();
+        ppisp.exposure_params().copy_(Tensor::from_vector({2.2f}, {1}, Device::CUDA));
+
+        std::vector<uint8_t> gt_u8_h(3 * kPix);
+        for (size_t i = 0; i < kPix; ++i) {
+            gt_u8_h[0 * kPix + i] = 130u;
+            gt_u8_h[1 * kPix + i] = 190u;
+            gt_u8_h[2 * kPix + i] = 254u;
+        }
+        Tensor gt_u8 = Tensor::empty({3, kH, kW}, Device::CUDA, DataType::UInt8);
+        ASSERT_EQ(cudaMemcpy(gt_u8.ptr<uint8_t>(), gt_u8_h.data(), gt_u8_h.size(), cudaMemcpyHostToDevice), cudaSuccess);
+        Tensor sky_mask = Tensor::empty({kH, kW}, Device::CUDA, DataType::UInt8);
+        const std::vector<uint8_t> mask_h(kPix, 128u);
+        ASSERT_EQ(cudaMemcpy(sky_mask.ptr<uint8_t>(), mask_h.data(), mask_h.size(), cudaMemcpyHostToDevice), cudaSuccess);
+
+        Tensor sky_inv;
+        ppisp.invert_to(gt_u8, sky_inv, 0, 0, nullptr, sky_mask);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto inv_v = sky_inv.cpu().to_vector();
+        EXPECT_GT(inv_v[2 * kPix], inv_v[1 * kPix] + 0.15f) << "Bright blue sky must preserve B >> G";
+        EXPECT_GT(inv_v[1 * kPix], inv_v[0 * kPix] + 0.10f) << "Bright blue sky must preserve G > R";
+
+        Camera cam(
+            Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+            16.0f, 16.0f, 8.0f, 8.0f, Tensor{}, Tensor{},
+            geosun::splat::core::CameraModelType::PINHOLE, "blue_sky_tobit.png", {}, {}, kW, kH, 0, 0);
+        BackgroundSH sky(3);
+        std::vector<float> coeffs(static_cast<size_t>(3 * sky.num_coeffs()), 0.0f);
+        const float dc_white = (0.98f - 0.50f) / 0.28209479f;
+        coeffs[0] = dc_white;
+        coeffs[1] = dc_white;
+        coeffs[2] = dc_white;
+        sky.set_coefficient_values(coeffs);
+        sky.zero_grad();
+        sky.backward_segment_and_ignore(
+            cam, sky_inv, sky_mask, 1.0f, 2, true, gt_u8, ppisp.frame_exposure_ptr(0));
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto g = sky.grad().cpu().to_vector();
+        EXPECT_GT(g[0], 1.0e-3f) << "Unclipped R channel must still pull white skybox down toward blue";
+        EXPECT_GT(g[1], 1.0e-3f) << "Unclipped G channel must still pull white skybox down toward blue";
+        EXPECT_NEAR(g[2], 0.0f, 1.0e-7f) << "Clipped B channel (>= 245) stays right-censored";
+    }
+
+    // 4) Zero-DC masked support (zero grad_output pixels accumulate 0 support) & closed-form Newton
+    //    convergence at -3.5 EV (< 1e-4 manifold error).
+    {
+        constexpr int L = 2, H = 2, W = 2, imgH = 16, imgW = 16;
+        Tensor support = Tensor::zeros({static_cast<size_t>(L * H * W)}, Device::CUDA, DataType::Float32);
+        const Tensor rgb = Tensor::full({3, imgH, imgW}, 0.5f, Device::CUDA, DataType::Float32);
+        const Tensor guide = Tensor::zeros({imgH, imgW}, Device::CUDA, DataType::Float32);
+        const Tensor zero_grad = Tensor::zeros({3, imgH, imgW}, Device::CUDA, DataType::Float32);
+        launch_bilateral_grid_accumulate_cell_support(
+            support.ptr<float>(), rgb.ptr<float>(), guide.ptr<float>(), nullptr,
+            L, H, W, imgH, imgW, nullptr, zero_grad.ptr<float>());
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        for (float sv : support.cpu().to_vector()) {
+            EXPECT_FLOAT_EQ(sv, 0.0f) << "Masked-out pixels (grad_output == 0) must contribute 0 cell support";
+        }
+
+        // Closed-form delta_0 + 3 Newton steps on uniform g = -3.5 EV must converge to ~0 EV.
+        Tensor grid = Tensor::full({1, L, H, W}, -3.5f, Device::CUDA, DataType::Float32);
+        const Tensor ones_support = Tensor::ones({static_cast<size_t>(L * H * W)}, Device::CUDA, DataType::Float32);
+        const Tensor id = Tensor::zeros({1}, Device::CUDA, DataType::Float32);
+        launch_bilateral_grid_project_support_zero_dc(
+            grid.ptr<float>(), ones_support.ptr<float>(), id.ptr<float>(),
+            1, L, H, W, nullptr, /*linear_light_ch0=*/true);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        for (float gv : grid.cpu().to_vector()) {
+            EXPECT_NEAR(gv, 0.0f, 1.0e-4f) << "Uniform -3.5 EV must project accurately onto unit gain manifold";
+        }
+    }
+}
